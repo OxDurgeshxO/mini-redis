@@ -1,6 +1,6 @@
 {
   "name": "@oxdurgesh/mini-redis",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "description": "Wire-compatible, in-memory Redis implementation from scratch in TypeScript with RESP2/RESP3 protocol, AOF persistence, RDB snapshotting, and Prometheus observability",
   "main": "dist/index.js",
   "bin": {

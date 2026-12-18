@@ -20,3 +20,14 @@ updates:
       prefix: "ci(deps)"
     labels:
       - "actions"
+  - package-ecosystem: "docker"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "sunday"
+    open-pull-requests-limit: 3
+    commit-message:
+      prefix: "ci(docker)"
+    labels:
+      - "docker"
+      - "dependencies"
