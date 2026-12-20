@@ -24,7 +24,7 @@ export class AofCompactor {
         if (entry.expiresAt !== null) {
           const ttlMs = entry.expiresAt - now;
           if (ttlMs > 0) {
-            cmd.push("PX", ttlMs.toString());
+            cmd.push("PXAT", entry.expiresAt.toString());
           }
         }
         buffers.push(RespEncoder.commandToBuffer(cmd));
