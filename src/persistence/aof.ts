@@ -9,6 +9,26 @@ import { logger } from "../observability/logger.js";
 
 export { FsyncPolicy };
 
+// Log expiry as a point in time, so a restart does not restart the countdown.
+// Older files with EX, PX and EXPIRE still replay.
+function toAbsoluteExpiry(args: string[]): string[] {
+  const cmd = args[0]?.toUpperCase();
+  if (cmd === "EXPIRE") {
+    return ["PEXPIREAT", args[1], String(Date.now() + parseInt(args[2], 10) * 1000)];
+  }
+  if (cmd !== "SET") return args;
+  const out = [...args];
+  for (let i = 3; i + 1 < out.length; i++) {
+    const opt = out[i].toUpperCase();
+    if (opt === "EX" || opt === "PX") {
+      out[i + 1] = String(Date.now() + parseInt(out[i + 1], 10) * (opt === "EX" ? 1000 : 1));
+      out[i] = "PXAT";
+      i++;
+    }
+  }
+  return out;
+}
+
 export class AofEngine {
   private filepath: string;
   private policy: FsyncPolicy;
@@ -16,6 +36,7 @@ export class AofEngine {
   private syncTimer: NodeJS.Timeout | null = null;
   private bufferQueue: Buffer[] = [];
   private isWriting = false;
+  private unsynced = false;
 
   constructor(filepath: string = "appendonly.aof", policy: FsyncPolicy = "everysec") {
     this.filepath = filepath;
@@ -41,7 +62,7 @@ export class AofEngine {
   public write(args: string[]): void {
     if (!this.fd) return;
 
-    const cmdBuffer = RespEncoder.commandToBuffer(args);
+    const cmdBuffer = RespEncoder.commandToBuffer(toAbsoluteExpiry(args));
     this.bufferQueue.push(cmdBuffer);
 
     if (this.policy === "always") {
@@ -52,16 +73,21 @@ export class AofEngine {
   }
 
   public flush(sync: boolean = false): void {
-    if (!this.fd || this.bufferQueue.length === 0 || this.isWriting) return;
+    if (!this.fd || this.isWriting) return;
+    if (this.bufferQueue.length === 0 && !(sync && this.unsynced)) return;
 
     this.isWriting = true;
     try {
       const combined = Buffer.concat(this.bufferQueue);
       this.bufferQueue = [];
-      fs.writeSync(this.fd, combined, 0, combined.length, null);
+      if (combined.length > 0) {
+        fs.writeSync(this.fd, combined, 0, combined.length, null);
+        this.unsynced = true;
+      }
 
       if (sync) {
         fs.fsyncSync(this.fd);
+        this.unsynced = false;
       }
     } catch (err) {
       logger.error("Error writing AOF buffer", { error: String(err) });
@@ -91,6 +117,7 @@ export class AofEngine {
         let ttlMs: number | undefined;
         let nx = false;
         let xx = false;
+        let expired = false;
 
         for (let i = 3; i < args.length; i++) {
           const opt = args[i].toUpperCase();
@@ -100,13 +127,18 @@ export class AofEngine {
           } else if (opt === "EX" && i + 1 < args.length) {
             ttlMs = parseInt(args[i + 1], 10) * 1000;
             i++;
+          } else if (opt === "PXAT" && i + 1 < args.length) {
+            ttlMs = parseInt(args[i + 1], 10) - Date.now();
+            expired = ttlMs <= 0;
+            i++;
           } else if (opt === "NX") {
             nx = true;
           } else if (opt === "XX") {
             xx = true;
           }
         }
-        store.set(key, val, ttlMs, nx, xx);
+        if (expired) store.delete(key);
+        else store.set(key, val, ttlMs, nx, xx);
       } else if (cmd === "DEL") {
         for (let i = 1; i < args.length; i++) {
           store.delete(args[i]);
@@ -130,6 +162,10 @@ export class AofEngine {
         store.append(args[1], args[2]);
       } else if (cmd === "EXPIRE") {
         store.expire(args[1], parseInt(args[2], 10));
+      } else if (cmd === "PEXPIREAT") {
+        const seconds = (parseInt(args[2], 10) - Date.now()) / 1000;
+        if (seconds > 0) store.expire(args[1], seconds);
+        else store.delete(args[1]);
       } else if (cmd === "PERSIST") {
         store.persist(args[1]);
       } else if (cmd === "RENAME") {
