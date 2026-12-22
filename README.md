@@ -123,16 +123,20 @@ npm run build:sea
 
 ## Performance Benchmarks
 
-Measured via pipelined TCP connection pool over 10,000 commands on standard Node 22 x86-64 runtime:
+Median of 10 runs on a laptop (Intel Core Ultra 5 226V, 16 GB RAM, on battery, Windows 11, Node.js v26.14.0). 1 client over TCP loopback, one command at a time with no pipelining, 3,000 requests per command, AOF off, server and client in the same process:
 
-| Command | Payload | Operations / sec | Avg Latency (P50) | Tail Latency (P99) |
-| :--- | :--- | :--- | :--- | :--- |
-| PING | Inline | **44,200 req/sec** | 0.72 ms | 1.85 ms |
-| SET | 100 Bytes | **39,500 req/sec** | 0.98 ms | 2.20 ms |
-| GET | 100 Bytes | **42,800 req/sec** | 0.81 ms | 1.95 ms |
+| Command | Value | Median ops/sec | Range over 10 runs |
+| :--- | :--- | :--- | :--- |
+| PING | N/A | **16,799** | 5,025 to 25,033 |
+| SET | 13 bytes | **16,085** | 11,693 to 22,622 |
+| GET | 13 bytes | **16,758** | 6,683 to 25,479 |
+| INCR | Integer | **17,921** | 13,545 to 29,440 |
 
-Run high-throughput benchmark locally:
+Other programs were running, so the spread is wide. The [benchmark report](./docs/BENCHMARKS.md) covers latency, 10 to 100 clients, memory and persistence.
+
+Run the same benchmark once:
 ```bash
+npm ci
 npm run benchmark
 ```
 
@@ -153,7 +157,7 @@ npm run benchmark
 
 ## Test & Verification
 
-Run the 46-test automated verification suite:
+Run the 55-test automated verification suite:
 ```bash
 npm test
 ```

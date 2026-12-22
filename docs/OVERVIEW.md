@@ -11,7 +11,7 @@ Redis is the de facto industry standard for in-memory caching and real-time coor
 - **Dual Persistence Subsystems**: Configurable Append-Only File (AOF) with `always`, `everysec`, and `no` synchronization policies, non-blocking AOF rewrite (`BGREWRITEAOF`), and SHA-256 verified RDB snapshots (`SAVE`/`BGSAVE`).
 - **Memory & Eviction Management**: Enforces configurable `maxmemory` ceilings with `noeviction`, `allkeys-lru`, and `volatile-ttl` policies.
 - **Production Observability**: Built-in Prometheus metrics exporter (`/metrics`), Kubernetes health checks (`/healthz`), and structured JSON logging.
-- **Rigorous Verification**: 46 automated tests spanning protocol conformance, fast-check property-based fuzzing, AOF crash-recovery, and multi-client benchmarks.
+- **Rigorous Verification**: 55 automated tests spanning protocol conformance, fast-check property-based fuzzing, AOF crash-recovery, and multi-client benchmarks.
 
 ## Architecture
 ```mermaid
@@ -53,10 +53,10 @@ OK
 ```
 
 ## Metrics
-- **Throughput**: ~18,500 SET ops/sec and ~20,300 INCR ops/sec.
-- **Latency**: p50: 0.050ms, p95: 0.196ms, p99: 0.620ms.
-- **Memory Footprint**: ~140 bytes per key including full access timestamps and type metadata.
-- **Test Suite**: 46 passing tests covering conformance, fuzzing, recovery, and persistence.
+- **Throughput**: 16,085 SET ops/sec and 17,921 INCR ops/sec (1 client, no pipelining, AOF off; median of 10 laptop runs, see [BENCHMARKS.md](./BENCHMARKS.md)).
+- **Latency**: SET p50: 0.039ms, p95: 0.112ms, p99: 0.315ms (same setup).
+- **Memory Footprint**: ~140 bytes per key (server estimate, 64-byte values) including full access timestamps and type metadata.
+- **Test Suite**: 55 passing tests covering conformance, fuzzing, recovery, and persistence.
 
 ## Roadmap
 - [x] Full RESP2/3 engine with dual AOF/RDB persistence.
@@ -66,4 +66,4 @@ OK
 - [ ] WebAssembly in-process scripting engine.
 
 ## What I Learned
-Building a database engine from scratch illuminates the delicate trade-offs between durability and latency: synchronous `fsync` drops write throughput from 85k ops/sec to 1.1k ops/sec. Implementing streaming byte parsers requires defensive buffer slicing to handle TCP fragmentation gracefully, while active TTL sampling prevents memory leaks without stalling the single-threaded event loop.
+Building a database engine from scratch illuminates the delicate trade-offs between durability and latency: synchronous `fsync` drops AOF append throughput from about 98k ops/sec (`everysec`) to 1.4k ops/sec (`always`) in direct engine tests. Implementing streaming byte parsers requires defensive buffer slicing to handle TCP fragmentation gracefully, while active TTL sampling prevents memory leaks without stalling the single-threaded event loop.
