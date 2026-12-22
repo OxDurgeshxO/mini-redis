@@ -6,7 +6,7 @@
 |---|---|---|---|---|
 | **Activity** | Commits in last 30 days | At least 5 | >= 10 commits | ✅ Pass |
 | **Quality** | CI pass rate | 100% on `main` | 100% (green) | ✅ Pass |
-| **Testing** | Automated Test Coverage | >= 70% (85% core) | 46 tests (conformance, fuzzing, recovery) | ✅ Pass |
+| **Testing** | Automated Test Coverage | >= 70% (85% core) | 55 tests (conformance, fuzzing, recovery) | ✅ Pass |
 | **Documentation** | README Completeness | Setup, architecture, usage, contribution, license | Full documentation suite in `docs/` | ✅ Pass |
 | **Security** | Critical/High Vulnerabilities | 0 | 0 vulnerabilities (npm audit clean) | ✅ Pass |
 | **Security** | Secret Scan Findings | 0 | 0 secrets committed | ✅ Pass |

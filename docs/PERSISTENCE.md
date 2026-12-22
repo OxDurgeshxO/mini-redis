@@ -12,11 +12,13 @@ By default, **AOF is enabled** with the `everysec` synchronization policy.
 
 ## 2. AOF Synchronization Policies (`appendfsync`)
 
-| Policy | Behavior | Performance | Data Loss Window |
+| Policy | Behavior | AOF Append Rate (median) | Data Loss Window |
 |---|---|---|---|
-| `always` | `fsync` executed synchronously after every single write command. | ~1,100 ops/sec (I/O bound) | 0 seconds (maximum durability) |
-| `everysec` *(default)* | Buffered writes flushed to OS cache immediately; background timer runs `fsync` every 1,000ms. | ~85,000 ops/sec | At most 1 second of transactions |
-| `no` | Flushed to OS buffer cache; OS flushes to physical disk when ready. | ~100,000 ops/sec | Dependent on OS buffer flush (~30s) |
+| `always` | `fsync` executed synchronously after every single write command. | 1,363 ops/sec (I/O bound) | 0 seconds (maximum durability) |
+| `everysec` *(default)* | Buffered writes flushed to OS cache immediately; background timer runs `fsync` every 1,000ms. | 98,068 ops/sec | At most 1 second of transactions |
+| `no` | Flushed to OS buffer cache; OS flushes to physical disk when ready. | 104,309 ops/sec | Dependent on OS buffer flush (~30s) |
+
+Rates come from direct engine tests with no network, 1,500 `SET` commands each. See [BENCHMARKS.md](./BENCHMARKS.md#6-persistence-performance-impact) for the setup and ranges.
 
 ---
 
