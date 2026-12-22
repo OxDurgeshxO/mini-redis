@@ -1,4 +1,6 @@
 import net from "net";
+import { timingSafeEqual } from "crypto";
+import { RespEncoder } from "../protocol/resp/encoder.js";
 import { RespParser } from "../protocol/resp/parser.js";
 import { ProtocolVersion } from "../protocol/resp/types.js";
 import { CommandRouter } from "./router.js";
@@ -12,6 +14,9 @@ export class ClientConnection {
   private proto: ProtocolVersion = 2;
   private onCloseCallback: () => void;
   private isDestroyed = false;
+  // Optional password: set REDIS_PASSWORD to require AUTH before any other command.
+  private password = process.env.REDIS_PASSWORD || "";
+  private authed = !process.env.REDIS_PASSWORD;
 
   constructor(
     id: string,
@@ -39,6 +44,11 @@ export class ClientConnection {
       const commandArgs = this.parser.parse();
       if (!commandArgs || commandArgs.length === 0) break;
 
+      const gate = this.checkAuth(commandArgs);
+      if (gate) {
+        responses.push(gate);
+        continue;
+      }
       const { response, newProto } = this.router.dispatch(commandArgs, this.proto);
       if (newProto !== undefined) {
         this.proto = newProto;
@@ -56,6 +66,18 @@ export class ClientConnection {
         });
       }
     }
+  }
+
+  private checkAuth(args: string[]): Buffer | null {
+    if (this.authed) return null;
+    if (args[0].toUpperCase() !== "AUTH") return RespEncoder.error("NOAUTH Authentication required.");
+    const given = Buffer.from(args[args.length - 1] ?? "");
+    const want = Buffer.from(this.password);
+    if (args.length >= 2 && given.length === want.length && timingSafeEqual(given, want)) {
+      this.authed = true;
+      return RespEncoder.simpleString("OK");
+    }
+    return RespEncoder.error("ERR invalid password");
   }
 
   private handleError(err: Error): void {
