@@ -115,7 +115,7 @@ export class MiniRedisServer {
   public listen(port?: number): Promise<void> {
     const targetPort = port ?? this.port;
     return new Promise((resolve, reject) => {
-      // Local only by default: there is no password. Set HOST=0.0.0.0 to expose it.
+      // Local only by default. Set HOST=0.0.0.0 to expose it, and REDIS_PASSWORD to require AUTH.
       this.server.listen(targetPort, process.env.HOST || "127.0.0.1", () => {
         logger.info(`mini-redis server listening on port ${targetPort}`, {
           port: targetPort,

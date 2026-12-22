@@ -157,3 +157,7 @@ Run the 46-test automated verification suite:
 ```bash
 npm test
 ```
+
+## Password
+
+Set `REDIS_PASSWORD` to require `AUTH <password>` before any other command. Without it the server accepts every connection, so keep it on the default local address (`127.0.0.1`) unless you set one.
