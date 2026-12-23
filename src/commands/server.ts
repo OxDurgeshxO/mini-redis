@@ -1,4 +1,4 @@
-import { createHash, timingSafeEqual } from "crypto";
+import { timingSafeEqual } from "crypto";
 import { keyToSlot } from "../cluster/hash_slot.js";
 import { metrics } from "../observability/metrics.js";
 import { CommandError, OK, Reply, Status } from "../protocol/resp/encoder.js";
@@ -7,13 +7,18 @@ import { parseInt64 } from "../storage/memory-store.js";
 import { VERSION } from "../version.js";
 import { Command, CommandTable, Context, Session } from "./types.js";
 
-const digest = (text: string) => createHash("sha256").update(text, "latin1").digest();
+/** The time taken can show whether the length is right, but not which characters are. */
+function samePassword(given: string, expected: string): boolean {
+  const a = Buffer.from(given, "latin1");
+  const b = Buffer.from(expected, "latin1");
+  return a.length === b.length && timingSafeEqual(a, b);
+}
 
 const unknownSub = (ctx: Context) =>
   new CommandError(`unknown subcommand '${ctx.args[1].slice(0, 128)}'. Try ${ctx.args[0].toUpperCase()} HELP.`);
 
 function login({ session, password }: Context, user: string, given: string): void {
-  if (user !== "default" || (password && !timingSafeEqual(digest(given), digest(password)))) {
+  if (user !== "default" || (password && !samePassword(given, password))) {
     throw new CommandError("WRONGPASS invalid username-password pair or user is disabled.");
   }
   session.authed = true;
