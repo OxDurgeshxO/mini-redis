@@ -1,14 +1,14 @@
 import { test } from "node:test";
 import assert from "node:assert";
-import fc from "fast-check";
+import * as fc from "fast-check";
 import { RespParser } from "../dist/protocol/resp/parser.js";
 import { RespEncoder } from "../dist/protocol/resp/encoder.js";
 import { KeyValueStore } from "../dist/storage/memory-store.js";
 import { CommandRouter } from "../dist/server/router.js";
 
 test("Property-based Fuzzing Suite (fast-check)", async (t) => {
-  await t.test("Fuzz: RespParser never crashes on arbitrary binary inputs", () => {
-    fc.assert(
+  await t.test("Fuzz: RespParser never crashes on arbitrary binary inputs", async () => {
+    await fc.assert(
       fc.property(fc.uint8Array({ minLength: 0, maxLength: 1024 }), (bytes) => {
         const parser = new RespParser();
         const buf = Buffer.from(bytes);
@@ -26,8 +26,8 @@ test("Property-based Fuzzing Suite (fast-check)", async (t) => {
     );
   });
 
-  await t.test("Fuzz: Bulk string round-trip invariant", () => {
-    fc.assert(
+  await t.test("Fuzz: Bulk string round-trip invariant", async () => {
+    await fc.assert(
       fc.property(
         fc.string({ minLength: 0, maxLength: 256 }),
         (originalStr) => {
@@ -44,11 +44,11 @@ test("Property-based Fuzzing Suite (fast-check)", async (t) => {
     );
   });
 
-  await t.test("Fuzz: CommandRouter never crashes on arbitrary command tokens", () => {
+  await t.test("Fuzz: CommandRouter never crashes on arbitrary command tokens", async () => {
     const store = new KeyValueStore();
     const router = new CommandRouter(store);
 
-    fc.assert(
+    await fc.assert(
       fc.property(
         fc.array(fc.string({ minLength: 1, maxLength: 50 }), { minLength: 1, maxLength: 5 }),
         (args) => {
@@ -65,10 +65,10 @@ test("Property-based Fuzzing Suite (fast-check)", async (t) => {
     );
   });
 
-  await t.test("Fuzz: KeyValueStore state transitions", () => {
+  await t.test("Fuzz: KeyValueStore state transitions", async () => {
     const store = new KeyValueStore();
 
-    fc.assert(
+    await fc.assert(
       fc.property(
         fc.commands([
           fc.tuple(fc.string({ minLength: 1, maxLength: 20 }), fc.string({ minLength: 0, maxLength: 50 })).map(
