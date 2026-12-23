@@ -2,6 +2,8 @@
 import { z } from "zod";
 import { MiniRedisServer } from "./server/tcp-server.js";
 import { logger } from "./observability/logger.js";
+import { parseMemory } from "./storage/memory-store.js";
+import { VERSION } from "./version.js";
 import { FsyncPolicy, EvictionPolicy } from "./protocol/resp/types.js";
 
 const ConfigSchema = z.object({
@@ -12,7 +14,17 @@ const ConfigSchema = z.object({
   aofPath: z.string().default("appendonly.aof"),
   fsyncPolicy: z.enum(["always", "everysec", "no"]).default("everysec"),
   rdbPath: z.string().default("dump.rdb"),
-  maxMemoryBytes: z.coerce.number().int().nonnegative().default(0),
+  maxMemoryBytes: z
+    .string()
+    .default("0")
+    .transform((text, ctx) => {
+      try {
+        return parseMemory(text);
+      } catch {
+        ctx.addIssue({ code: "custom", message: "Use bytes or a unit, for example 100mb" });
+        return z.NEVER;
+      }
+    }),
   evictionPolicy: z.enum(["noeviction", "allkeys-lru", "volatile-ttl"]).default("noeviction"),
   logLevel: z.enum(["DEBUG", "INFO", "WARN", "ERROR"]).default("INFO")
 });
@@ -93,7 +105,7 @@ process.on("SIGINT", () => shutdown("SIGINT"));
 process.on("SIGTERM", () => shutdown("SIGTERM"));
 
 server.listen().then(() => {
-  console.log(`⚡ Mini-Redis v2.0.0 listening on port ${config.port} (Metrics on :${config.metricsPort}/metrics)`);
+  console.log(`⚡ Mini-Redis v${VERSION} listening on port ${config.port} (Metrics on :${config.metricsPort}/metrics)`);
   console.log(`Persistence: AOF=${config.enableAof ? "enabled (" + config.aofPath + ")" : "disabled"}, RDB=${config.rdbPath}`);
   console.log(`Eviction Policy: ${config.evictionPolicy} (MaxMemory: ${config.maxMemoryBytes === 0 ? "unlimited" : config.maxMemoryBytes + "B"})`);
 }).catch((err) => {

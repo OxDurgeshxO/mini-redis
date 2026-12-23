@@ -1,6 +1,6 @@
 import net from "node:net";
 import fs from "node:fs";
-import { MiniRedisServer } from "../dist/server.js";
+import { MiniRedisServer } from "../dist/server/tcp-server.js";
 
 const PORT = 6398;
 const RDB_FILE = "./demo_dump.rdb";
@@ -33,14 +33,11 @@ function sendCommand(client: net.Socket, args: string[]): Promise<string> {
 
 async function runDemo() {
   console.log("\x1b[36m========================================================\x1b[0m");
-  console.log("\x1b[1m\x1b[32m       🚀 MINI-REDIS WIRE-COMPATIBLE LIVE DEMO         \x1b[0m");
+  console.log("\x1b[1m\x1b[32m       🚀 MINI-REDIS LIVE DEMO                 \x1b[0m");
   console.log("\x1b[36m========================================================\x1b[0m\n");
 
-  server.listen(() => {
-    console.log(`\x1b[33m[Server]\x1b[0m Listening on 127.0.0.1:${PORT} (RESP2 Protocol)`);
-  });
-
-  await sleep(150);
+  await server.listen();
+  console.log(`\x1b[33m[Server]\x1b[0m Listening on 127.0.0.1:${PORT} (RESP2 Protocol)`);
 
   const client = net.createConnection({ port: PORT, host: "127.0.0.1" }, async () => {
     console.log("\x1b[33m[Client]\x1b[0m Connected to MiniRedis TCP socket.\n");

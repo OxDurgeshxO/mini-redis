@@ -6,6 +6,47 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.2.0] - Unreleased
+
+### Security
+- Optional password: `REDIS_PASSWORD` and `AUTH`.
+- The server listens on `127.0.0.1` by default. Set `HOST` to change it.
+- Malformed input can no longer crash or hang the server, with or without a password. It closes only that connection.
+- Size limits on commands, with much lower limits before login.
+- The metrics port listens on `HOST` (default `127.0.0.1`) instead of every address.
+- The Docker image no longer contains npm.
+
+### Fixed
+- Restarting no longer applies commands twice, brings back deleted, flushed or evicted keys, or fails to start on some data.
+- A cut-off AOF no longer swallows later writes. The damaged part is kept in a separate file.
+- Failed AOF writes are reported (`-MISCONF`, `/healthz` 503) instead of returning `OK`.
+- A crash during `BGREWRITEAOF` or `SAVE` no longer loses the old file.
+- Keys and values can hold any bytes.
+- `maxmemory` covers hashes and sets, accepts units such as `100mb`, and is much faster with many keys.
+- `INCR` and `APPEND` keep the expiry time. Hashes and sets can expire, be renamed and report their type.
+- `npm run demo` and the smoke test work again.
+
+### Added
+- `SETEX` `PSETEX` `SETNX` `GETSET` `GETDEL` `MGET` `MSET` `INCRBY` `DECRBY` `UNLINK` `PEXPIRE` `EXPIREAT` `PEXPIREAT` `PTTL` `SCAN` `HMGET` `HDEL` `HLEN` `HEXISTS` `HKEYS` `HVALS` `SREM` `SCARD` `SELECT 0` `FLUSHALL` `TIME` `LASTSAVE` `QUIT`, and the `KEEPTTL`, `EXAT` and `PXAT` options of `SET`.
+
+### Changed
+- **When the AOF has data, the snapshot is ignored at startup.** See "Upgrading" in `docs/PERSISTENCE.md`.
+- `SISMEMBER` returns an integer in RESP3, as Redis does.
+- The Docker image keeps its data in `/data`.
+- The Kubernetes manifest needs a password secret and creates its own volume claim.
+
+### Removed
+- Command latency histogram, the single executable build, which did not run, and npm package publishing.
+
+---
+
+## [2.1.0] - 2026-11-16
+
+### Added
+- `CLUSTER` information commands. The server still runs alone.
+
+---
+
 ## [2.0.0] - 2026-11-16
 
 ### Added

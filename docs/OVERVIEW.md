@@ -1,17 +1,17 @@
 # Project Overview: mini-redis
 
 ## Problem
-Redis is the de facto industry standard for in-memory caching and real-time coordination, but understanding its internal systems architecture—specifically protocol framing, single-threaded event loop multiplexing, memory eviction heuristics, and persistence trade-offs—requires constructing one from first principles. Many reference implementations cut corners by skipping binary framing, omitting active TTL expiration, or avoiding durable persistence.
+Redis is the de facto industry standard for in-memory caching and real-time coordination, but understanding its internal systems architecture—specifically protocol framing, single-threaded event loop multiplexing, memory eviction heuristics, and persistence trade-offs—requires constructing one from first principles.
 
 ## Solution
-`mini-redis` is a wire-compatible, production-ready Redis server engineered from scratch in strict TypeScript. It implements streaming RESP2/RESP3 parsing over TCP sockets, dual AOF/RDB persistence engines with cryptographic checksum validation, hybrid active/lazy key expiration, maxmemory LRU eviction, and complete Prometheus observability.
+`mini-redis` is a Redis-compatible subset built from scratch in strict TypeScript to learn how Redis works. It implements streaming RESP2/RESP3 parsing over TCP sockets, dual AOF/RDB persistence engines with checksum validation, hybrid active/lazy key expiration, maxmemory LRU eviction, and Prometheus metrics.
 
 ## Key Features
-- **Strict Protocol Conformance**: Full streaming RESP2 & RESP3 parser supporting arrays, bulk strings, integers, errors, inline commands, pipelining, and partial TCP frames.
-- **Dual Persistence Subsystems**: Configurable Append-Only File (AOF) with `always`, `everysec`, and `no` synchronization policies, non-blocking AOF rewrite (`BGREWRITEAOF`), and SHA-256 verified RDB snapshots (`SAVE`/`BGSAVE`).
+- **Protocol**: Streaming parser with RESP2 and RESP3 replies, inline commands, pipelining, partial TCP frames and size limits.
+- **Dual Persistence Subsystems**: Configurable Append-Only File (AOF) with `always`, `everysec`, and `no` synchronization policies, AOF rewrite (`BGREWRITEAOF`), and SHA-256 verified RDB snapshots (`SAVE`/`BGSAVE`).
 - **Memory & Eviction Management**: Enforces configurable `maxmemory` ceilings with `noeviction`, `allkeys-lru`, and `volatile-ttl` policies.
-- **Production Observability**: Built-in Prometheus metrics exporter (`/metrics`), Kubernetes health checks (`/healthz`), and structured JSON logging.
-- **Rigorous Verification**: 55 automated tests spanning protocol conformance, fast-check property-based fuzzing, AOF crash-recovery, and multi-client benchmarks.
+- **Observability**: Built-in Prometheus metrics exporter (`/metrics`), Kubernetes health checks (`/healthz`), and structured JSON logging.
+- **Tests**: Protocol conformance, fast-check property-based fuzzing, and restarts of a killed server.
 
 ## Architecture
 ```mermaid
@@ -38,7 +38,7 @@ flowchart TD
 - **Containerization**: Multi-stage Alpine Dockerfile + Kubernetes deployment manifests
 
 ## Demo
-Run directly via npx or Docker:
+Start the server (see the [README](../README.md)), then:
 ```bash
 # Connect with official redis-cli
 redis-cli -p 6379
@@ -53,13 +53,13 @@ OK
 ```
 
 ## Metrics
+Measured on version 2.1.0:
 - **Throughput**: 16,085 SET ops/sec and 17,921 INCR ops/sec (1 client, no pipelining, AOF off; median of 10 laptop runs, see [BENCHMARKS.md](./BENCHMARKS.md)).
 - **Latency**: SET p50: 0.039ms, p95: 0.112ms, p99: 0.315ms (same setup).
 - **Memory Footprint**: ~140 bytes per key (server estimate, 64-byte values) including full access timestamps and type metadata.
-- **Test Suite**: 55 passing tests covering conformance, fuzzing, recovery, and persistence.
 
 ## Roadmap
-- [x] Full RESP2/3 engine with dual AOF/RDB persistence.
+- [x] RESP2/3 engine with dual AOF/RDB persistence.
 - [x] Prometheus exporter, structured logging, and eviction policies.
 - [ ] Asynchronous master-replica replication (`PSYNC`).
 - [ ] Redis Streams and Pub/Sub broadcasting.

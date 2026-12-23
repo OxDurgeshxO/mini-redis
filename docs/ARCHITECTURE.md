@@ -2,7 +2,7 @@
 
 ## 1. System Overview
 
-`mini-redis` is an in-memory, network-accessible data structure store wire-compatible with Redis. It implements the RESP2 and RESP3 wire protocols over raw TCP sockets, providing high-throughput command dispatch, sub-millisecond latencies, deterministic key expiration, memory management with configurable eviction policies, and durable persistence via Append-Only File (AOF) logging and point-in-time RDB snapshots.
+`mini-redis` is an in-memory data store that supports a subset of Redis. It reads RESP2 and RESP3 over TCP sockets, expires keys, evicts keys when memory is full, and saves data with an Append-Only File (AOF) and snapshots.
 
 ```mermaid
 flowchart TD
@@ -13,8 +13,6 @@ flowchart TD
     
     Router --> Commands["Command Handlers (src/commands/)"]
     Commands --> Store["Memory Store (src/storage/memory-store.ts)"]
-    
-    Store --> TTL["TTL Active/Lazy Scheduler (src/storage/ttl.ts)"]
     
     Router -- Mutating Commands --> AOF["AOF Engine (src/persistence/aof.ts)"]
     AOF --> AOFDisk[("appendonly.aof")]
@@ -32,24 +30,23 @@ flowchart TD
 ### 2.1 Server & Networking Layer (`src/server/`)
 - **`tcp-server.ts`**: Oversees the TCP socket listener, client tracking, connection ceilings (`maxclients`), backpressure handling, and graceful shutdown orchestration (`SIGINT` / `SIGTERM`).
 - **`connection.ts`**: Encapsulates client socket state, per-connection buffer accumulation, protocol version negotiation (`HELLO`), pipelining execution, and socket draining.
-- **`router.ts`**: Strongly typed command dispatcher. Intercepts commands, validates argument counts, routes to command domain handlers, benchmarks execution latencies, and funnels write commands to the persistence layer.
+- **`router.ts`**: Looks each command up in a table, checks the argument count and login, and runs it. If the data changed, it logs the resulting state to the AOF, not the command text. For example, `EXPIRE` is logged as a fixed point in time.
 
 ### 2.2 Protocol Layer (`src/protocol/resp/`)
-- **`parser.ts`**: Zero-copy capable streaming parser for RESP2 and RESP3 specifications. Accumulates partial frames across TCP packet boundaries, handles inline command formats, bulk strings, nulls, integers, simple strings, arrays, and error codes.
-- **`encoder.ts`**: Serialization engine formatting in-memory TypeScript structures into exact Redis byte responses (`+OK`, `$-1`, `*2`, `:42`, `-ERR`).
+- **`parser.ts`**: Streaming parser for commands sent as arrays of bulk strings or as inline text. Keeps partial commands until the rest arrives, and enforces size limits. Arguments are strings with one character per byte, so binary data survives.
+- **`encoder.ts`**: Turns replies into bytes (`+OK`, `$-1`, `*2`, `:42`, `-ERR`).
 
 ### 2.3 Storage Layer (`src/storage/`)
-- **`memory-store.ts`**: In-memory hash tables powering Strings, Hashes, and Sets. Maintains access timestamps (`lastAccessedAt`) for LRU calculation and exact payload byte estimations for memory tracking.
-- **`ttl.ts`**: Hybrid expiration scheduler combining:
-  1. *Lazy Expiration*: Keys evaluated on access; expired entries immediately evicted.
-  2. *Active Expiration*: Periodic background ticks sampling 20 keys with expirations, reclaiming memory for dormant keys.
+- **`memory-store.ts`**: One map of keys to strings, hashes and sets, each with an optional expiry time. Keeps a running total of estimated bytes for `maxmemory`. Expired keys are removed in two ways:
+  1. *Lazy Expiration*: A key is checked when it is used.
+  2. *Active Expiration*: A timer checks keys that have an expiry time.
 
 ### 2.4 Persistence Layer (`src/persistence/`)
-- **`aof.ts`**: Write-ahead logging engine recording every state-mutating command. Supports configurable sync policies (`always`, `everysec`, `no`).
-- **`compaction.ts`**: Background AOF rewriting (`BGREWRITEAOF`) summarizing memory state into minimal creation commands to prevent log unbounded growth.
+- **`aof.ts`**: Logs every change with a choice of sync policy (`always`, `everysec`, `no`), replays the log at startup, and rewrites it for `BGREWRITEAOF`.
+- **`files.ts`**: Replaces a file safely: write a temporary file, sync, rename.
 - **`rdb-snapshot.ts`**: Point-in-time binary snapshotting with `REDIS0009` header, JSON state payload, and cryptographic SHA-256 integrity checksums.
-- **`recovery.ts`**: Orchestrates two-phase boot recovery: loads RDB snapshot base, then replays AOF logs.
+- **`recovery.ts`**: Loads the AOF if it has data, otherwise the snapshot. See [PERSISTENCE.md](./PERSISTENCE.md#5-what-happens-at-startup).
 
 ### 2.5 Observability Layer (`src/observability/`)
 - **`logger.ts`**: Structured JSON logging emitting level, timestamp, pid, and correlation context.
-- **`metrics.ts`**: Prometheus registry providing standard counter, gauge, and latency histograms over an embedded HTTP service on port 9121.
+- **`metrics.ts`**: Prometheus registry providing counters and gauges over an embedded HTTP service on port 9121.

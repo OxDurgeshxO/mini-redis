@@ -4,7 +4,6 @@ import fs from "fs";
 import { KeyValueStore } from "../dist/storage/memory-store.js";
 import { AofEngine } from "../dist/persistence/aof.js";
 import { RdbSnapshotEngine } from "../dist/persistence/rdb-snapshot.js";
-import { RecoveryManager } from "../dist/persistence/recovery.js";
 
 const TEST_AOF = "recovery_test.aof";
 const TEST_RDB = "recovery_test.rdb";
@@ -46,7 +45,7 @@ test("Persistence, Recovery & Eviction Suite", async (t) => {
   await t.test("RDB snapshot with SHA-256 integrity check and restoration", () => {
     const store = new KeyValueStore();
     store.set("snap:a", "val-a");
-    store.hset("snap:hash", "field1", "val1");
+    store.hset("snap:hash", ["field1", "val1"]);
     store.sadd("snap:set", ["member1", "member2"]);
 
     const rdb = new RdbSnapshotEngine(TEST_RDB);

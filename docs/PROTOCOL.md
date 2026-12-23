@@ -2,7 +2,7 @@
 
 ## 1. Supported Wire Protocols
 
-`mini-redis` implements full wire compatibility for **RESP2** (default) and protocol negotiation up to **RESP3** via the `HELLO` handshake.
+`mini-redis` speaks **RESP2** by default and **RESP3** after a `HELLO 3` handshake.
 
 ---
 
@@ -51,7 +51,9 @@ Error messages replicate official Redis strings:
 - `-ERR unknown command \`X\`\r\n`
 - `-ERR value is not an integer or out of range\r\n`
 - `-ERR syntax error\r\n`
-- `-ERR OOM command not allowed when used memory > 'maxmemory'\r\n`
+- `-WRONGTYPE Operation against a key holding the wrong kind of value\r\n`
+- `-MISCONF ...` when the AOF cannot be written
+- `-OOM command not allowed when used memory > 'maxmemory'\r\n`
 - `-ERR no such key\r\n`
 
 ---
@@ -61,6 +63,19 @@ Error messages replicate official Redis strings:
 Clients switch to RESP3 using `HELLO 3`. `mini-redis` responds with server capabilities serialized as a RESP3 map (`%`):
 ```text
 Client -> HELLO 3
-Server <- %5\r\n$6\r\nserver\r\n$10\r\nmini-redis\r\n$7\r\nversion\r\n$5\r\n2.0.0\r\n$5\r\nproto\r\n$1\r\n3\r\n$4\r\nmode\r\n$10\r\nstandalone\r\n$4\r\nrole\r\n$6\r\nmaster\r\n
+Server <- %7 server, version, proto (:3), id, mode, role, modules
 ```
-Under RESP3, null values serialize as `_\r\n`, booleans as `#t\r\n` or `#f\r\n`, sets as `~<len>\r\n`, and maps as `%<len>\r\n`.
+Under RESP3, null values serialize as `_\r\n`, sets as `~<len>\r\n`, and maps as `%<len>\r\n`. `SISMEMBER` returns `:1` or `:0` in both versions, as Redis does.
+
+---
+
+## 5. Limits and Bad Input
+
+| Limit | Logged in | Before `AUTH` |
+|---|---|---|
+| One value | 64 MB | 16 KB |
+| Arguments per command | 1,048,576 | 10 |
+| Whole command | 128 MB | 64 KB |
+| Inline command | 64 KB | 64 KB |
+
+Input that is not valid RESP gets `-ERR Protocol error: ...` and that connection is closed. Other clients are not affected.

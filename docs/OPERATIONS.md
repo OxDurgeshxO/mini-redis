@@ -1,34 +1,41 @@
-# Operational Runbook & Production Deployment: mini-redis
+# Running: mini-redis
 
 ## 1. Container Deployment (Docker)
 
 `mini-redis` includes a multi-stage Docker build with built-in health check probes:
 
 ```bash
-# Build production Docker image
-docker build -t mini-redis:v2.0.0 .
+# Build the image
+docker build -t mini-redis:local .
 
 # Run with persistent volume and exposed metrics
 docker run -d \
   --name mini-redis \
-  -p 6379:6379 \
-  -p 9121:9121 \
+  -p 127.0.0.1:6379:6379 \
+  -p 127.0.0.1:9121:9121 \
   -v mini_redis_data:/data \
-  -e REDIS_AOF=true \
-  -e REDIS_AOF_PATH=/data/appendonly.aof \
-  -e REDIS_RDB_PATH=/data/dump.rdb \
-  mini-redis:v2.0.0
+  -e REDIS_PASSWORD=choose-a-password \
+  mini-redis:local
 ```
+
+Data is kept in `/data`. The metrics port has no password, so do not open it to the internet.
 
 ---
 
 ## 2. Kubernetes Deployment (`k8s/deployment.yaml`)
 
-Production Kubernetes manifest featuring:
-- Readiness and liveness probes against `:9121/healthz`
+Create the password secret first:
+```bash
+kubectl create secret generic mini-redis-auth --from-literal=password=<your password>
+kubectl apply -f k8s/deployment.yaml
+```
+
+The manifest has:
+- One replica that is stopped before a new one starts, because two servers must not share an AOF
+- A readiness probe on `:9121/healthz` and a liveness probe on the Redis port
 - Prometheus scrape annotations on `:9121/metrics`
 - PersistentVolumeClaim for durable storage
-- Graceful termination lifecycle hooks (`terminationGracePeriodSeconds: 30`)
+- A non-root user, a read-only root filesystem and a 200 MB `maxmemory`
 
 ---
 
@@ -48,7 +55,7 @@ scrape_configs:
 ### Key Production Alerts
 1. **Saturation Alert (`mini_redis_connected_clients > 8000`)**: Indicates connection leak or client pool misconfiguration.
 2. **Eviction Spike (`rate(mini_redis_evicted_keys_total[5m]) > 100`)**: Database approaching `maxmemory` limit.
-3. **High Latency Alert (`mini_redis_command_latency_seconds_bucket > 0.05`)**: Investigate disk I/O contention during AOF sync.
+3. **Health check failing (`/healthz` returns 503)**: The AOF cannot be written. Check free disk space.
 
 ---
 
@@ -56,7 +63,7 @@ scrape_configs:
 
 When receiving `SIGINT` or `SIGTERM`:
 1. Server stops accepting new client connections.
-2. Active client sockets are cleanly processed and drained.
+2. Client connections are closed.
 3. In-flight AOF buffers are flushed and `fsync`ed to physical disk.
 4. Background timers (TTL scheduler, sync intervals) are stopped.
 5. Sockets and HTTP metrics listeners are closed.

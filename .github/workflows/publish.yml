@@ -1,4 +1,4 @@
-name: Publish Package & Release
+name: Release
 
 on:
   push:
@@ -8,11 +8,10 @@ on:
 
 permissions:
   contents: write
-  packages: write
 
 jobs:
   release:
-    name: Build, Package & Publish
+    name: Build, Test & Release
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -23,8 +22,6 @@ jobs:
         with:
           package-manager-cache: false
           node-version: 22
-          registry-url: 'https://npm.pkg.github.com'
-          scope: '@oxdurgesh'
 
       - name: Install dependencies
         run: npm ci
@@ -35,18 +32,8 @@ jobs:
       - name: Run verification test suite
         run: npm test
 
-      - name: Verify Single Executable Application blob
-        run: npm run build:sea
-
       - name: Create npm tarball
         run: npm pack
-
-      - name: Publish to GitHub Packages
-        run: |
-          # Only publish if scoped token is present
-          npm publish --provenance=false || echo "Package publish skipped (manual trigger or existing version)"
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3 # v3.1.0
@@ -54,5 +41,4 @@ jobs:
         with:
           files: |
             oxdurgesh-mini-redis-*.tgz
-            sea-prep.blob
           generate_release_notes: true

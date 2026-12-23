@@ -1,78 +1,84 @@
-import { KeyValueStore } from "../storage/memory-store.js";
-import { RespEncoder } from "../protocol/resp/encoder.js";
-import { ProtocolVersion } from "../protocol/resp/types.js";
+import { CommandError, OK, Reply, Status } from "../protocol/resp/encoder.js";
+import { globMatch } from "../storage/glob.js";
+import { parseInt64 } from "../storage/memory-store.js";
+import { expiryTime } from "./string.js";
+import { CommandTable, Context } from "./types.js";
 
-export class KeyCommands {
-  public static exists(args: string[], store: KeyValueStore): Buffer {
-    if (args.length < 2) {
-      return RespEncoder.error("wrong number of arguments for 'exists' command");
-    }
-    let count = 0;
-    for (let i = 1; i < args.length; i++) {
-      if (store.exists(args[i])) {
-        count++;
-      }
-    }
-    return RespEncoder.integer(count);
-  }
+const count = (args: string[], test: (key: string) => boolean) => args.slice(1).filter(test).length;
 
-  public static expire(args: string[], store: KeyValueStore): Buffer {
-    if (args.length !== 3) {
-      return RespEncoder.error("wrong number of arguments for 'expire' command");
-    }
-    const seconds = parseInt(args[2], 10);
-    if (isNaN(seconds)) {
-      return RespEncoder.error("value is not an integer or out of range");
-    }
-    const ok = store.expire(args[1], seconds);
-    return RespEncoder.integer(ok ? 1 : 0);
+const expire = (unit: 1 | 1000, absolute: boolean, name: string) => ({ args, store }: Context): Reply => {
+  const at = expiryTime(args[2], unit, absolute, name, false);
+  const current = store.peek(args[1])?.expiresAt ?? null;
+  for (const option of args.slice(3)) {
+    const allowed: Record<string, boolean> = {
+      NX: current === null,
+      XX: current !== null,
+      GT: current !== null && at > current,
+      LT: current === null || at < current
+    };
+    const ok = allowed[option.toUpperCase()];
+    if (ok === undefined) throw new CommandError(`Unsupported option ${option}`);
+    if (!ok) return 0;
   }
+  return store.expireAt(args[1], at) ? 1 : 0;
+};
 
-  public static ttl(args: string[], store: KeyValueStore): Buffer {
-    if (args.length !== 2) {
-      return RespEncoder.error("wrong number of arguments for 'ttl' command");
-    }
-    const ttlVal = store.ttl(args[1]);
-    return RespEncoder.integer(ttlVal);
+const matching = ({ store }: Context, pattern: string, type?: string): string[] => {
+  const found: string[] = [];
+  for (const [key] of store.liveEntries()) {
+    if (globMatch(pattern, key) && (!type || store.type(key) === type)) found.push(key);
   }
+  return found;
+};
 
-  public static persist(args: string[], store: KeyValueStore): Buffer {
-    if (args.length !== 2) {
-      return RespEncoder.error("wrong number of arguments for 'persist' command");
-    }
-    const ok = store.persist(args[1]);
-    return RespEncoder.integer(ok ? 1 : 0);
+function scan(ctx: Context): Reply {
+  // ponytail: returns every match in one page (COUNT is only a hint). Add real cursors if this blocks too long.
+  const { args } = ctx;
+  if (parseInt64(args[1]) !== 0n) return ["0", []];
+  const options: Record<string, string> = { MATCH: "*", COUNT: "10", TYPE: "" };
+  for (let i = 2; i < args.length; i += 2) {
+    const opt = args[i].toUpperCase();
+    if (!Object.hasOwn(options, opt) || i + 1 >= args.length) throw new CommandError("syntax error");
+    options[opt] = args[i + 1];
   }
-
-  public static keys(args: string[], store: KeyValueStore, proto: ProtocolVersion): Buffer {
-    if (args.length !== 2) {
-      return RespEncoder.error("wrong number of arguments for 'keys' command");
-    }
-    const matching = store.keys(args[1]);
-    return RespEncoder.array(matching, proto);
-  }
-
-  public static type(args: string[], store: KeyValueStore): Buffer {
-    if (args.length !== 2) {
-      return RespEncoder.error("wrong number of arguments for 'type' command");
-    }
-    const t = store.type(args[1]);
-    return RespEncoder.simpleString(t);
-  }
-
-  public static rename(args: string[], store: KeyValueStore): Buffer {
-    if (args.length !== 3) {
-      return RespEncoder.error("wrong number of arguments for 'rename' command");
-    }
-    const oldKey = args[1];
-    const newKey = args[2];
-    if (oldKey === newKey) {
-      return RespEncoder.ok();
-    }
-    const ok = store.rename(oldKey, newKey);
-    if (!ok) {
-      return RespEncoder.error("no such key");
-    }
-    return RespEncoder.ok();
-  }
+  if (parseInt64(options.COUNT) < 1n) throw new CommandError("syntax error");
+  return ["0", matching(ctx, options.MATCH, options.TYPE.toLowerCase())];
 }
+
+const del: CommandTable[string] = {
+  arity: -2,
+  write: true,
+  keys: [1, -1, 1],
+  run: ({ args, store }) => count(args, (key) => store.delete(key))
+};
+
+export const keyCommands: CommandTable = {
+  DEL: del,
+  UNLINK: del,
+  EXISTS: { arity: -2, keys: [1, -1, 1], run: ({ args, store }) => count(args, (key) => store.exists(key)) },
+  EXPIRE: { arity: -3, write: true, run: expire(1000, false, "expire") },
+  PEXPIRE: { arity: -3, write: true, run: expire(1, false, "pexpire") },
+  EXPIREAT: { arity: -3, write: true, run: expire(1000, true, "expireat") },
+  PEXPIREAT: { arity: -3, write: true, run: expire(1, true, "pexpireat") },
+  TTL: {
+    arity: 2,
+    run: ({ args, store }) => {
+      const ms = store.pttl(args[1]);
+      return ms < 0 ? ms : Math.floor((ms + 500) / 1000);
+    }
+  },
+  PTTL: { arity: 2, run: ({ args, store }) => store.pttl(args[1]) },
+  PERSIST: { arity: 2, write: true, run: ({ args, store }) => (store.expireAt(args[1], null) ? 1 : 0) },
+  KEYS: { arity: 2, keys: [0, 0, 0], run: (ctx) => matching(ctx, ctx.args[1]) },
+  SCAN: { arity: -2, keys: [0, 0, 0], run: scan },
+  TYPE: { arity: 2, run: ({ args, store }) => new Status(store.type(args[1])) },
+  RENAME: {
+    arity: 3,
+    write: true,
+    keys: [1, 2, 1],
+    run: ({ args, store }) => {
+      if (!store.rename(args[1], args[2])) throw new CommandError("no such key");
+      return OK;
+    }
+  }
+};

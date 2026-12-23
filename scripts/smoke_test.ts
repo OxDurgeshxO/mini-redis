@@ -27,8 +27,7 @@ function fetchHttp(url: string): Promise<string> {
 
 async function runSmokeTest() {
   console.log("==> 1. Launching mini-redis server instance...");
-  const serverProc = spawn("node", ["dist/index.js"], {
-    env: { ...process.env, PORT: "6379", METRICS_PORT: "9121", AOF_ENABLED: "false" },
+  const serverProc = spawn(process.execPath, ["dist/index.js", "--port", "6379", "--metrics-port", "9121", "--no-aof"], {
     stdio: "inherit"
   });
 
@@ -72,7 +71,7 @@ async function runSmokeTest() {
     const health = await fetchHttp("http://127.0.0.1:9121/healthz");
     console.log("Healthz response:", health.trim());
 
-    console.log("==> SMOKE TEST PASSED 100%!");
+    console.log("==> Smoke test passed");
   } finally {
     client.destroy();
     serverProc.kill("SIGTERM");

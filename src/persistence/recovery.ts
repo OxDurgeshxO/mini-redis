@@ -3,38 +3,15 @@ import { AofEngine } from "./aof.js";
 import { RdbSnapshotEngine } from "./rdb-snapshot.js";
 import { logger } from "../observability/logger.js";
 
-export interface PersistenceConfig {
-  enableAof: boolean;
-  aofPath: string;
-  rdbPath: string;
-}
-
-export class RecoveryManager {
-  public static recover(
-    store: KeyValueStore,
-    aofEngine?: AofEngine,
-    rdbEngine?: RdbSnapshotEngine,
-    enableAof: boolean = true
-  ): { aofCommands: number; rdbRestored: boolean } {
-    let rdbRestored = false;
-    let aofCommands = 0;
-
-    // 1. Try loading RDB base snapshot
-    if (rdbEngine) {
-      rdbRestored = rdbEngine.restore(store);
-    }
-
-    // 2. Replay AOF log on top
-    if (enableAof && aofEngine) {
-      aofCommands = aofEngine.replay(store);
-    }
-
-    logger.info("Database recovery sequence finished", {
-      rdbRestored,
-      aofCommands,
-      totalKeys: store.dbsize()
-    });
-
-    return { aofCommands, rdbRestored };
+/**
+ * As in Redis, the AOF wins when it is on and has data. Loading both would apply commands twice.
+ * With an empty AOF, the snapshot is loaded and copied into the AOF, so the AOF is complete.
+ */
+export function recover(store: KeyValueStore, aof: AofEngine | undefined, rdb: RdbSnapshotEngine): void {
+  if (aof?.hasData()) {
+    aof.replay(store);
+    logger.info("Loaded the AOF. The snapshot file, if any, was not used");
+  } else if (rdb.restore(store) && aof) {
+    if (!aof.rewrite(store)) throw new Error("Could not copy the snapshot into the AOF");
   }
 }

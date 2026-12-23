@@ -1,6 +1,6 @@
 # Architecture Roadmap: mini-redis
 
-This roadmap details the engineering trajectory for `mini-redis` across upcoming milestones.
+Ideas for later versions. None of the unchecked items is started or promised.
 
 ---
 
@@ -8,17 +8,17 @@ This roadmap details the engineering trajectory for `mini-redis` across upcoming
 
 ```mermaid
 flowchart LR
-    M1["v2.0 (Current)<br/>RESP2/3 Engine, AOF/RDB, Observability"] --> M2["v2.5 (Next)<br/>Async Replication & Streams"]
-    M2 --> M3["v3.0 (Future)<br/>Cluster Sharding & Scripting"]
+    M1["v2.2 (Current)<br/>RESP2/3 Engine, AOF/RDB, Observability"] --> M2["v2.5 (Idea)<br/>Async Replication & Streams"]
+    M2 --> M3["v3.0 (Idea)<br/>Cluster Sharding & Scripting"]
 ```
 
 ---
 
 ## 2. Milestone Details
 
-### v2.0 (Delivered - Current Release)
-- [x] Complete RESP2 parser with inline commands, pipelining, and partial TCP frames.
-- [x] Full String, Key, Hash, Set, and Server command sets.
+### v2.2 (Current)
+- [x] RESP2 parser with inline commands, pipelining, and partial TCP frames.
+- [x] The common String, Key, Hash, Set and Server commands.
 - [x] Dual persistence: AOF write logging (always, everysec, no) + RDB snapshots with SHA-256 validation.
 - [x] Active and lazy TTL expiration schedulers.
 - [x] Maxmemory enforcement with `noeviction`, `allkeys-lru`, and `volatile-ttl` policies.

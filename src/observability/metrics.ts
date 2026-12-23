@@ -1,4 +1,11 @@
 import http from "http";
+import { logger } from "./logger.js";
+
+export interface MetricsSource {
+  memoryBytes: number;
+  keysCount: number;
+  healthy: boolean;
+}
 
 export class MetricsRegistry {
   private commandCounts: Map<string, number> = new Map();
@@ -6,27 +13,13 @@ export class MetricsRegistry {
   private totalCommandsProcessed = 0;
   private expiredKeysTotal = 0;
   private evictedKeysTotal = 0;
-  private latencyBuckets: Map<string, number[]> = new Map(); // command -> latencies ms
   private startTime = Date.now();
   private httpServer: http.Server | null = null;
 
+  /** Pass only known command names: they become metric labels. */
   public incrementCommand(command: string): void {
-    const cmd = command.toUpperCase();
-    this.commandCounts.set(cmd, (this.commandCounts.get(cmd) ?? 0) + 1);
+    this.commandCounts.set(command, (this.commandCounts.get(command) ?? 0) + 1);
     this.totalCommandsProcessed++;
-  }
-
-  public recordLatency(command: string, latencyMs: number): void {
-    const cmd = command.toUpperCase();
-    let list = this.latencyBuckets.get(cmd);
-    if (!list) {
-      list = [];
-      this.latencyBuckets.set(cmd, list);
-    }
-    list.push(latencyMs);
-    if (list.length > 5000) {
-      list.shift(); // Bound memory
-    }
   }
 
   public setConnectedClients(count: number): void {
@@ -42,45 +35,23 @@ export class MetricsRegistry {
   }
 
   public getSnapshot(memoryBytes: number, totalKeys: number): string {
-    const uptimeSec = Math.floor((Date.now() - this.startTime) / 1000);
-    const lines: string[] = [
-      "# HELP mini_redis_uptime_seconds Number of seconds server has been running.",
-      "# TYPE mini_redis_uptime_seconds gauge",
-      `mini_redis_uptime_seconds ${uptimeSec}`,
-      "",
-      "# HELP mini_redis_connected_clients Current number of connected client sockets.",
-      "# TYPE mini_redis_connected_clients gauge",
-      `mini_redis_connected_clients ${this.connectedClients}`,
-      "",
-      "# HELP mini_redis_memory_bytes Current estimated memory usage in bytes.",
-      "# TYPE mini_redis_memory_bytes gauge",
-      `mini_redis_memory_bytes ${memoryBytes}`,
-      "",
-      "# HELP mini_redis_keys_total Total active keys in the database.",
-      "# TYPE mini_redis_keys_total gauge",
-      `mini_redis_keys_total ${totalKeys}`,
-      "",
-      "# HELP mini_redis_commands_total Total number of commands executed by type.",
-      "# TYPE mini_redis_commands_total counter"
-    ];
-
-    for (const [cmd, count] of this.commandCounts.entries()) {
-      lines.push(`mini_redis_commands_total{command="${cmd}"} ${count}`);
-    }
-
-    lines.push(
-      "",
-      "# HELP mini_redis_expired_keys_total Total keys expired via active or lazy TTL.",
-      "# TYPE mini_redis_expired_keys_total counter",
-      `mini_redis_expired_keys_total ${this.expiredKeysTotal}`,
-      "",
-      "# HELP mini_redis_evicted_keys_total Total keys evicted due to maxmemory policy.",
-      "# TYPE mini_redis_evicted_keys_total counter",
-      `mini_redis_evicted_keys_total ${this.evictedKeysTotal}`,
-      ""
+    const metric = (name: string, type: string, help: string, value: number) =>
+      `# HELP mini_redis_${name} ${help}\n# TYPE mini_redis_${name} ${type}\nmini_redis_${name} ${value}\n`;
+    const commands = [...this.commandCounts].map(
+      ([cmd, count]) => `mini_redis_commands_total{command="${cmd}"} ${count}`
     );
-
-    return lines.join("\n");
+    return [
+      metric("uptime_seconds", "gauge", "Seconds since the server started.", this.getStats().uptimeSeconds),
+      metric("connected_clients", "gauge", "Connected client sockets.", this.connectedClients),
+      metric("memory_bytes", "gauge", "Estimated memory used by the data.", memoryBytes),
+      metric("keys_total", "gauge", "Keys in the database.", totalKeys),
+      "# HELP mini_redis_commands_total Commands run, by name.",
+      "# TYPE mini_redis_commands_total counter",
+      ...commands,
+      "",
+      metric("expired_keys_total", "counter", "Keys removed because they expired.", this.expiredKeysTotal),
+      metric("evicted_keys_total", "counter", "Keys evicted by the maxmemory policy.", this.evictedKeysTotal)
+    ].join("\n");
   }
 
   public getStats() {
@@ -93,38 +64,28 @@ export class MetricsRegistry {
     };
   }
 
-  public startHttpServer(port: number = 9121, getMemoryAndKeys: () => { memoryBytes: number; keysCount: number }): void {
+  public startHttpServer(port: number, host: string, source: () => MetricsSource): void {
     if (this.httpServer) return;
-
     this.httpServer = http.createServer((req, res) => {
+      const { memoryBytes, keysCount, healthy } = source();
       if (req.url === "/metrics") {
-        const { memoryBytes, keysCount } = getMemoryAndKeys();
-        const payload = this.getSnapshot(memoryBytes, keysCount);
         res.writeHead(200, { "Content-Type": "text/plain; version=0.0.4; charset=utf-8" });
-        res.end(payload);
+        res.end(this.getSnapshot(memoryBytes, keysCount));
       } else if (req.url === "/healthz" || req.url === "/health") {
-        res.writeHead(200, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ status: "healthy", timestamp: new Date().toISOString() }));
+        res.writeHead(healthy ? 200 : 503, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ status: healthy ? "healthy" : "unhealthy", timestamp: new Date().toISOString() }));
       } else {
         res.writeHead(404, { "Content-Type": "text/plain" });
         res.end("Not Found\n");
       }
     });
-
-    this.httpServer.listen(port, () => {
-      // Background metrics server listening
-    });
-
-    this.httpServer.on("error", () => {
-      // Port in use or permission error; handled gracefully
-    });
+    this.httpServer.on("error", (err) => logger.error("Metrics server is not running", { port, error: String(err) }));
+    this.httpServer.listen(port, host);
   }
 
   public stopHttpServer(): void {
-    if (this.httpServer) {
-      this.httpServer.close();
-      this.httpServer = null;
-    }
+    this.httpServer?.close();
+    this.httpServer = null;
   }
 }
 

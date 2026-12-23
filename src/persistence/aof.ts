@@ -4,216 +4,161 @@ import { RespEncoder } from "../protocol/resp/encoder.js";
 import { RespParser } from "../protocol/resp/parser.js";
 import { KeyValueStore } from "../storage/memory-store.js";
 import { FsyncPolicy } from "../protocol/resp/types.js";
-import { AofCompactor } from "./compaction.js";
+import { CommandRouter } from "../server/router.js";
 import { logger } from "../observability/logger.js";
+import { replaceFile } from "./files.js";
 
 export { FsyncPolicy };
 
-// Log expiry as a point in time, so a restart does not restart the countdown.
-// Older files with EX, PX and EXPIRE still replay.
-function toAbsoluteExpiry(args: string[]): string[] {
-  const cmd = args[0]?.toUpperCase();
-  if (cmd === "EXPIRE") {
-    return ["PEXPIREAT", args[1], String(Date.now() + parseInt(args[2], 10) * 1000)];
+const NO_LIMITS = { maxBulk: Infinity, maxArgs: Infinity, maxCommand: Infinity };
+
+/** Smallest set of commands that rebuilds the current data. */
+function* snapshotCommands(store: KeyValueStore): Generator<string[]> {
+  for (const [key, { value, expiresAt }] of store.liveEntries()) {
+    if (typeof value === "string") yield ["SET", key, value];
+    else if (value instanceof Map) yield ["HSET", key, ...[...value].flat()];
+    else yield ["SADD", key, ...value];
+    if (expiresAt !== null) yield ["PEXPIREAT", key, String(expiresAt)];
   }
-  if (cmd !== "SET") return args;
-  const out = [...args];
-  for (let i = 3; i + 1 < out.length; i++) {
-    const opt = out[i].toUpperCase();
-    if (opt === "EX" || opt === "PX") {
-      out[i + 1] = String(Date.now() + parseInt(out[i + 1], 10) * (opt === "EX" ? 1000 : 1));
-      out[i] = "PXAT";
-      i++;
-    }
-  }
-  return out;
 }
 
 export class AofEngine {
-  private filepath: string;
-  private policy: FsyncPolicy;
+  /** True after a write error, until a later write succeeds. */
+  public failed = false;
   private fd: number | null = null;
   private syncTimer: NodeJS.Timeout | null = null;
-  private bufferQueue: Buffer[] = [];
-  private isWriting = false;
+  private queue: Buffer[] = []; // not written yet; kept when a write fails
   private unsynced = false;
 
-  constructor(filepath: string = "appendonly.aof", policy: FsyncPolicy = "everysec") {
-    this.filepath = filepath;
-    this.policy = policy;
-  }
+  constructor(
+    private filepath: string = "appendonly.aof",
+    public readonly policy: FsyncPolicy = "everysec"
+  ) {}
 
   public init(): void {
-    const dir = path.dirname(this.filepath);
-    if (dir && dir !== "." && !fs.existsSync(dir)) {
-      fs.mkdirSync(dir, { recursive: true });
-    }
-
+    fs.mkdirSync(path.dirname(this.filepath), { recursive: true });
     this.fd = fs.openSync(this.filepath, "a+");
-
     if (this.policy === "everysec") {
-      this.syncTimer = setInterval(() => {
-        this.flush(true);
-      }, 1000);
+      this.syncTimer = setInterval(() => this.flush(true), 1000);
       this.syncTimer.unref();
     }
   }
 
   public write(args: string[]): void {
-    if (!this.fd) return;
-
-    const cmdBuffer = RespEncoder.commandToBuffer(toAbsoluteExpiry(args));
-    this.bufferQueue.push(cmdBuffer);
-
-    if (this.policy === "always") {
-      this.flush(true);
-    } else {
-      this.flush(false);
-    }
+    if (this.fd === null) return;
+    this.queue.push(RespEncoder.commandToBuffer(args));
+    this.flush(this.policy === "always");
   }
 
-  public flush(sync: boolean = false): void {
-    if (!this.fd || this.isWriting) return;
-    if (this.bufferQueue.length === 0 && !(sync && this.unsynced)) return;
-
-    this.isWriting = true;
+  /** Writes queued commands. On an error, sets `failed` and keeps what was not written. */
+  public flush(sync = false): void {
+    if (this.fd === null) return;
     try {
-      const combined = Buffer.concat(this.bufferQueue);
-      this.bufferQueue = [];
-      if (combined.length > 0) {
-        fs.writeSync(this.fd, combined, 0, combined.length, null);
+      while (this.queue.length > 0) {
+        const written = fs.writeSync(this.fd, this.queue[0]);
         this.unsynced = true;
+        if (written < this.queue[0].length) this.queue[0] = this.queue[0].subarray(written);
+        else this.queue.shift();
       }
-
-      if (sync) {
+      if (sync && this.unsynced) {
         fs.fsyncSync(this.fd);
         this.unsynced = false;
       }
+      this.failed = false;
     } catch (err) {
-      logger.error("Error writing AOF buffer", { error: String(err) });
-    } finally {
-      this.isWriting = false;
+      if (!this.failed) logger.error("Error writing AOF", { error: String(err) });
+      this.failed = true;
     }
   }
 
+  public hasData(): boolean {
+    return fs.existsSync(this.filepath) && fs.statSync(this.filepath).size > 0;
+  }
+
+  /**
+   * Rebuilds the store from the log. If the end is cut off or unreadable, that part is
+   * moved to a separate file, so new writes are never appended to a broken command.
+   */
   public replay(store: KeyValueStore): number {
-    if (!fs.existsSync(this.filepath)) return 0;
+    if (!this.hasData()) return 0;
+    const content = fs.readFileSync(this.filepath);
+    const parser = new RespParser(NO_LIMITS, false);
+    parser.append(content);
+    const router = new CommandRouter(store);
 
-    const fileContent = fs.readFileSync(this.filepath);
-    if (fileContent.length === 0) return 0;
-
-    const parser = new RespParser();
-    parser.append(fileContent);
-
-    let replayedCommands = 0;
-    while (true) {
-      const args = parser.parse();
-      if (!args || args.length === 0) break;
-
-      const cmd = args[0].toUpperCase();
-      if (cmd === "SET") {
-        const key = args[1];
-        const val = args[2];
-        let ttlMs: number | undefined;
-        let nx = false;
-        let xx = false;
-        let expired = false;
-
-        for (let i = 3; i < args.length; i++) {
-          const opt = args[i].toUpperCase();
-          if (opt === "PX" && i + 1 < args.length) {
-            ttlMs = parseInt(args[i + 1], 10);
-            i++;
-          } else if (opt === "EX" && i + 1 < args.length) {
-            ttlMs = parseInt(args[i + 1], 10) * 1000;
-            i++;
-          } else if (opt === "PXAT" && i + 1 < args.length) {
-            ttlMs = parseInt(args[i + 1], 10) - Date.now();
-            expired = ttlMs <= 0;
-            i++;
-          } else if (opt === "NX") {
-            nx = true;
-          } else if (opt === "XX") {
-            xx = true;
-          }
+    let replayed = 0;
+    let skipped = 0;
+    let problem = "incomplete last command";
+    store.loading = true;
+    try {
+      for (let args = parser.parse(); args; args = parser.parse()) {
+        try {
+          router.execute(args);
+          replayed++;
+        } catch {
+          skipped++; // one bad command must not stop the server from starting
         }
-        if (expired) store.delete(key);
-        else store.set(key, val, ttlMs, nx, xx);
-      } else if (cmd === "DEL") {
-        for (let i = 1; i < args.length; i++) {
-          store.delete(args[i]);
-        }
-      } else if (cmd === "HSET") {
-        const key = args[1];
-        for (let i = 2; i < args.length; i += 2) {
-          if (i + 1 < args.length) {
-            store.hset(key, args[i], args[i + 1]);
-          }
-        }
-      } else if (cmd === "SADD") {
-        const key = args[1];
-        const members = args.slice(2);
-        store.sadd(key, members);
-      } else if (cmd === "INCR") {
-        store.incr(args[1], 1);
-      } else if (cmd === "DECR") {
-        store.incr(args[1], -1);
-      } else if (cmd === "APPEND") {
-        store.append(args[1], args[2]);
-      } else if (cmd === "EXPIRE") {
-        store.expire(args[1], parseInt(args[2], 10));
-      } else if (cmd === "PEXPIREAT") {
-        const seconds = (parseInt(args[2], 10) - Date.now()) / 1000;
-        if (seconds > 0) store.expire(args[1], seconds);
-        else store.delete(args[1]);
-      } else if (cmd === "PERSIST") {
-        store.persist(args[1]);
-      } else if (cmd === "RENAME") {
-        store.rename(args[1], args[2]);
-      } else if (cmd === "FLUSHDB") {
-        store.flushdb();
       }
-
-      replayedCommands++;
+    } catch (err) {
+      problem = String(err);
+    } finally {
+      store.loading = false;
     }
 
-    logger.info("AOF replay complete", { filepath: this.filepath, replayedCommands });
-    return replayedCommands;
-  }
-
-  public rewrite(store: KeyValueStore): boolean {
-    this.flush(true);
-    if (this.fd !== null) {
-      try {
-        fs.closeSync(this.fd);
-      } catch {}
-      this.fd = null;
-    }
-    const success = AofCompactor.rewrite(store, this.filepath);
-    this.fd = fs.openSync(this.filepath, "a+");
-    return success;
-  }
-
-  public bgrewriteaof(store: KeyValueStore): Promise<boolean> {
-    return new Promise((resolve) => {
-      setImmediate(() => {
-        const result = this.rewrite(store);
-        resolve(result);
+    if (parser.consumed < content.length) {
+      const saved = `${this.filepath}.dropped.${Date.now()}`;
+      fs.writeFileSync(saved, content.subarray(parser.consumed));
+      fs.truncateSync(this.filepath, parser.consumed);
+      logger.warn("AOF was cut back to its last complete command", {
+        problem,
+        droppedBytes: content.length - parser.consumed,
+        saved
       });
-    });
+    }
+    if (skipped > 0) logger.warn("AOF commands skipped because they failed", { skipped });
+    logger.info("AOF replay complete", { filepath: this.filepath, replayed });
+    return replayed;
+  }
+
+  /** Replaces the log with the current data. Blocks other commands while it runs. */
+  public rewrite(store: KeyValueStore): boolean {
+    if (this.fd === null) return false;
+    try {
+      replaceFile(
+        this.filepath,
+        (function* () {
+          // An empty log would mean "no data yet", and an old snapshot would be loaded at the next start.
+          if (store.dbsize() === 0) yield RespEncoder.commandToBuffer(["FLUSHDB"]);
+          for (const args of snapshotCommands(store)) yield RespEncoder.commandToBuffer(args);
+        })(),
+        () => {
+          // Windows cannot replace a file that is open.
+          fs.closeSync(this.fd!);
+          this.fd = null;
+        }
+      );
+      this.queue = []; // already part of the snapshot
+      this.unsynced = this.failed = false;
+      logger.info("AOF rewritten", { filepath: this.filepath });
+      return true;
+    } catch (err) {
+      logger.error("AOF rewrite failed", { error: String(err) });
+      return false;
+    } finally {
+      try {
+        this.fd ??= fs.openSync(this.filepath, "a+");
+      } catch (err) {
+        logger.error("Cannot reopen the AOF", { error: String(err) });
+        this.failed = true;
+      }
+    }
   }
 
   public close(): void {
-    if (this.syncTimer) {
-      clearInterval(this.syncTimer);
-      this.syncTimer = null;
-    }
+    if (this.syncTimer) clearInterval(this.syncTimer);
+    this.syncTimer = null;
     this.flush(true);
-    if (this.fd) {
-      try {
-        fs.closeSync(this.fd);
-      } catch {}
-      this.fd = null;
-    }
+    if (this.fd !== null) fs.closeSync(this.fd);
+    this.fd = null;
   }
 }
