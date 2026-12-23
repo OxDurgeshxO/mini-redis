@@ -1,15 +1,13 @@
-import fs from "fs";
-import path from "path";
-import { TtlScheduler } from "./ttl.js";
+import { CommandError } from "../protocol/resp/encoder.js";
 import { EvictionPolicy } from "../protocol/resp/types.js";
 import { metrics } from "../observability/metrics.js";
 
-export interface StoreEntry {
-  value: string;
-  type: "string";
-  createdAt: number;
-  lastAccessedAt: number;
-  expiresAt: number | null; // epoch timestamp in ms or null
+export type Value = string | Map<string, string> | Set<string>;
+
+export interface Entry {
+  value: Value;
+  expiresAt: number | null; // epoch ms
+  size: number;
 }
 
 export interface StoreOptions {
@@ -17,444 +15,350 @@ export interface StoreOptions {
   evictionPolicy?: EvictionPolicy;
 }
 
+const KEY_OVERHEAD = 64;
+const ITEM_OVERHEAD = 32;
+const INT64_MAX = 2n ** 63n - 1n;
+const INT64_MIN = -(2n ** 63n);
+
+export function parseInt64(text: string): bigint {
+  if (/^(0|-?[1-9]\d{0,18})$/.test(text)) {
+    const n = BigInt(text);
+    if (n >= INT64_MIN && n <= INT64_MAX) return n;
+  }
+  throw new CommandError("value is not an integer or out of range");
+}
+
+/** Accepts plain bytes or Redis units: 100kb, 100mb, 1gb (1024) and 100k, 100m, 1g (1000). */
+export function parseMemory(text: string): number {
+  const m = /^(\d+)(b|k|kb|m|mb|g|gb)?$/i.exec(text.trim());
+  const units: Record<string, number> = { b: 1, k: 1e3, kb: 1024, m: 1e6, mb: 1024 ** 2, g: 1e9, gb: 1024 ** 3 };
+  const bytes = m ? Number(m[1]) * units[(m[2] ?? "b").toLowerCase()] : NaN;
+  if (!Number.isSafeInteger(bytes)) throw new CommandError("argument must be a memory value");
+  return bytes;
+}
+
+function sizeOf(key: string, value: Value): number {
+  let size = key.length + KEY_OVERHEAD;
+  if (typeof value === "string") return size + value.length;
+  if (value instanceof Map) for (const [f, v] of value) size += f.length + v.length + ITEM_OVERHEAD;
+  else for (const m of value) size += m.length + ITEM_OVERHEAD;
+  return size;
+}
+
+/** Keys and values are latin1 strings, so .length is the byte length. */
 export class KeyValueStore {
-  private store: Map<string, StoreEntry> = new Map();
-  private hashes: Map<string, Map<string, string>> = new Map();
-  private sets: Map<string, Set<string>> = new Map();
-  private maxMemoryBytes: number = 0; // 0 = unlimited
-  private evictionPolicy: EvictionPolicy = "noeviction";
-  private ttlScheduler: TtlScheduler;
+  // With allkeys-lru, reads move a key to the end, so the first key is the least recently used.
+  private entries: Map<string, Entry> = new Map();
+  private volatile: Set<string> = new Set(); // keys with an expiry
+  private sweep: Iterator<string> = this.volatile.values();
+  private usedBytes = 0;
+  private maxMemoryBytes: number;
+  private evictionPolicy: EvictionPolicy;
+  private timer: NodeJS.Timeout;
 
-  constructor(options?: StoreOptions) {
-    if (options?.maxMemoryBytes) {
-      this.maxMemoryBytes = options.maxMemoryBytes;
-    }
-    if (options?.evictionPolicy) {
-      this.evictionPolicy = options.evictionPolicy;
-    }
+  /** Goes up on every change, so callers can tell whether a command modified anything. */
+  public changes = 0;
+  /** While loading from disk the memory limit is ignored. */
+  public loading = false;
+  public onEvict: (key: string) => void = () => {};
 
-    this.ttlScheduler = new TtlScheduler(
-      (key) => {
-        this.delete(key);
-        metrics.incrementExpiredKeys(1);
-      },
-      (count) => {
-        const results: [string, number][] = [];
-        for (const [k, entry] of this.store.entries()) {
-          if (entry.expiresAt !== null) {
-            results.push([k, entry.expiresAt]);
-            if (results.length >= count) break;
-          }
-        }
-        return results;
-      }
-    );
-    this.ttlScheduler.start(100);
+  constructor(options: StoreOptions = {}) {
+    this.maxMemoryBytes = options.maxMemoryBytes ?? 0;
+    this.evictionPolicy = options.evictionPolicy ?? "noeviction";
+    this.timer = setInterval(() => this.expireCycle(), 100);
+    this.timer.unref();
   }
 
+  public destroy(): void {
+    clearInterval(this.timer);
+  }
+
+  // --- Configuration and memory ---
   public setConfig(param: string, value: string): boolean {
     const p = param.toLowerCase();
     if (p === "maxmemory") {
-      this.maxMemoryBytes = parseInt(value, 10) || 0;
+      this.maxMemoryBytes = parseMemory(value);
       return true;
     }
-    if (p === "maxmemory-policy") {
-      if (value === "noeviction" || value === "allkeys-lru" || value === "volatile-ttl") {
-        this.evictionPolicy = value;
-        return true;
-      }
+    if (p === "maxmemory-policy" && ["noeviction", "allkeys-lru", "volatile-ttl"].includes(value)) {
+      this.evictionPolicy = value as EvictionPolicy;
+      return true;
     }
     return false;
   }
 
-  public getConfig(param: string): string | null {
-    const p = param.toLowerCase();
-    if (p === "maxmemory") return this.maxMemoryBytes.toString();
-    if (p === "maxmemory-policy") return this.evictionPolicy;
-    return null;
+  public getConfig(param: "maxmemory" | "maxmemory-policy"): string {
+    return param === "maxmemory" ? String(this.maxMemoryBytes) : this.evictionPolicy;
   }
 
   public getEstimatedMemory(): number {
-    let bytes = 0;
-    for (const [k, v] of this.store.entries()) {
-      bytes += Buffer.byteLength(k, "utf-8") + Buffer.byteLength(v.value, "utf-8") + 64;
-    }
-    for (const [k, m] of this.hashes.entries()) {
-      bytes += Buffer.byteLength(k, "utf-8") + 64;
-      for (const [hk, hv] of m.entries()) {
-        bytes += Buffer.byteLength(hk, "utf-8") + Buffer.byteLength(hv, "utf-8") + 32;
-      }
-    }
-    for (const [k, s] of this.sets.entries()) {
-      bytes += Buffer.byteLength(k, "utf-8") + 64;
-      for (const m of s.values()) {
-        bytes += Buffer.byteLength(m, "utf-8") + 32;
-      }
-    }
-    return bytes;
+    return this.usedBytes;
   }
 
-  private evictIfNecessary(requiredBytes: number): void {
-    if (this.maxMemoryBytes <= 0) return;
-
-    while (this.getEstimatedMemory() + requiredBytes > this.maxMemoryBytes) {
-      if (this.evictionPolicy === "noeviction") {
-        throw new Error("OOM command not allowed when used memory > 'maxmemory'");
+  private makeRoom(bytes: number): void {
+    if (this.maxMemoryBytes <= 0 || this.loading) return;
+    while (this.usedBytes + bytes > this.maxMemoryBytes) {
+      const victim = this.pickVictim();
+      if (victim === undefined) {
+        throw new CommandError("OOM command not allowed when used memory > 'maxmemory'.");
       }
-
-      let candidateKey: string | null = null;
-
-      if (this.evictionPolicy === "allkeys-lru") {
-        let oldestAccess = Infinity;
-        for (const [k, entry] of this.store.entries()) {
-          if (entry.lastAccessedAt < oldestAccess) {
-            oldestAccess = entry.lastAccessedAt;
-            candidateKey = k;
-          }
-        }
-      } else if (this.evictionPolicy === "volatile-ttl") {
-        let shortestTtl = Infinity;
-        for (const [k, entry] of this.store.entries()) {
-          if (entry.expiresAt !== null && entry.expiresAt < shortestTtl) {
-            shortestTtl = entry.expiresAt;
-            candidateKey = k;
-          }
-        }
-      }
-
-      if (!candidateKey) {
-        throw new Error("OOM command not allowed when used memory > 'maxmemory' and no keys eligible for eviction");
-      }
-
-      this.delete(candidateKey);
+      this.remove(victim);
       metrics.incrementEvictedKeys(1);
+      this.onEvict(victim);
     }
   }
 
-  // --- String Key-Value Operations ---
-  public set(
-    key: string,
-    value: string,
-    ttlMs?: number,
-    nx?: boolean,
-    xx?: boolean
-  ): boolean {
-    const existing = this.get(key);
-    if (nx && existing !== null) return false;
-    if (xx && existing === null) return false;
-
-    const estimatedSize = Buffer.byteLength(key, "utf-8") + Buffer.byteLength(value, "utf-8") + 64;
-    this.evictIfNecessary(estimatedSize);
-
-    const now = Date.now();
-    const expiresAt = ttlMs !== undefined ? now + ttlMs : null;
-    this.store.set(key, {
-      value,
-      type: "string",
-      createdAt: now,
-      lastAccessedAt: now,
-      expiresAt
-    });
-    return true;
+  private pickVictim(): string | undefined {
+    if (this.evictionPolicy === "allkeys-lru") return this.entries.keys().next().value;
+    if (this.evictionPolicy === "noeviction") return undefined;
+    // ponytail: scans every key with an expiry; use a heap if volatile-ttl gets slow.
+    let victim: string | undefined;
+    let soonest = Infinity;
+    for (const key of this.volatile) {
+      const at = this.entries.get(key)!.expiresAt!;
+      if (at < soonest) [soonest, victim] = [at, key];
+    }
+    return victim;
   }
 
-  public get(key: string): string | null {
-    const entry = this.store.get(key);
-    if (!entry) return null;
-
-    if (entry.expiresAt !== null && Date.now() > entry.expiresAt) {
-      this.store.delete(key);
+  // --- Entries ---
+  /** Live entry for a key, dropping it if it has expired. */
+  public peek(key: string): Entry | undefined {
+    const entry = this.entries.get(key);
+    if (entry && entry.expiresAt !== null && Date.now() >= entry.expiresAt) {
+      this.remove(key);
       metrics.incrementExpiredKeys(1);
-      return null;
+      return undefined;
     }
+    return entry;
+  }
 
-    entry.lastAccessedAt = Date.now();
+  private read<T extends Value>(key: string, isType: (v: Value) => v is T): T | null {
+    const entry = this.peek(key);
+    if (!entry) return null;
+    if (!isType(entry.value)) {
+      throw new CommandError("WRONGTYPE Operation against a key holding the wrong kind of value");
+    }
+    if (this.maxMemoryBytes > 0 && this.evictionPolicy === "allkeys-lru") {
+      this.entries.delete(key);
+      this.entries.set(key, entry);
+    }
     return entry.value;
   }
+  private str = (key: string) => this.read(key, (v): v is string => typeof v === "string");
+  private hash = (key: string) => this.read(key, (v): v is Map<string, string> => v instanceof Map);
+  private members = (key: string) => this.read(key, (v): v is Set<string> => v instanceof Set);
 
-  public getDel(key: string): string | null {
-    const val = this.get(key);
-    if (val !== null) {
-      this.delete(key);
-    }
-    return val;
+  private remove(key: string): boolean {
+    const entry = this.entries.get(key);
+    if (!entry) return false;
+    this.usedBytes -= entry.size;
+    this.volatile.delete(key);
+    return this.entries.delete(key);
+  }
+
+  /** Replaces a key, whatever its type. An expiry in the past deletes it. */
+  public put(key: string, value: Value, expiresAt: number | null = null): void {
+    const size = sizeOf(key, value);
+    this.makeRoom(size - (this.entries.get(key)?.size ?? 0));
+    this.remove(key);
+    this.changes++;
+    if (expiresAt !== null && expiresAt <= Date.now()) return;
+    this.entries.set(key, { value, expiresAt, size });
+    this.usedBytes += size;
+    if (expiresAt !== null) this.volatile.add(key);
+  }
+
+  private grow(key: string, bytes: number): void {
+    const entry = this.entries.get(key)!;
+    entry.size += bytes;
+    this.usedBytes += bytes;
+    this.changes++;
   }
 
   public delete(key: string): boolean {
-    let deleted = false;
-    const entry = this.store.get(key);
-    if (entry) {
-      if (entry.expiresAt === null || Date.now() <= entry.expiresAt) {
-        deleted = true;
-      }
-      this.store.delete(key);
-    }
-    if (this.hashes.delete(key)) deleted = true;
-    if (this.sets.delete(key)) deleted = true;
-    return deleted;
+    if (!this.peek(key)) return false;
+    this.changes++;
+    return this.remove(key);
   }
 
   public exists(key: string): boolean {
-    return this.get(key) !== null || this.hashes.has(key) || this.sets.has(key);
-  }
-
-  public expire(key: string, seconds: number): boolean {
-    const entry = this.store.get(key);
-    if (!entry) return false;
-    if (entry.expiresAt !== null && Date.now() > entry.expiresAt) {
-      this.store.delete(key);
-      return false;
-    }
-    entry.expiresAt = Date.now() + seconds * 1000;
-    return true;
-  }
-
-  public ttl(key: string): number {
-    const entry = this.store.get(key);
-    if (!entry) return -2; // Key does not exist
-    if (entry.expiresAt === null) return -1; // Key exists with no expiry
-
-    const remainingMs = entry.expiresAt - Date.now();
-    if (remainingMs <= 0) {
-      this.store.delete(key);
-      metrics.incrementExpiredKeys(1);
-      return -2;
-    }
-    return Math.floor(remainingMs / 1000);
-  }
-
-  public persist(key: string): boolean {
-    const entry = this.store.get(key);
-    if (!entry || entry.expiresAt === null) return false;
-    if (Date.now() > entry.expiresAt) {
-      this.store.delete(key);
-      return false;
-    }
-    entry.expiresAt = null;
-    return true;
-  }
-
-  public keys(pattern: string): string[] {
-    const allKeys: string[] = [];
-    const now = Date.now();
-
-    for (const [k, v] of this.store.entries()) {
-      if (v.expiresAt !== null && now > v.expiresAt) continue;
-      allKeys.push(k);
-    }
-    for (const k of this.hashes.keys()) {
-      if (!allKeys.includes(k)) allKeys.push(k);
-    }
-    for (const k of this.sets.keys()) {
-      if (!allKeys.includes(k)) allKeys.push(k);
-    }
-
-    if (pattern === "*") return allKeys;
-
-    const regex = new RegExp("^" + pattern.replace(/\*/g, ".*").replace(/\?/g, ".") + "$");
-    return allKeys.filter((k) => regex.test(k));
+    return this.peek(key) !== undefined;
   }
 
   public type(key: string): string {
-    if (this.get(key) !== null) return "string";
-    if (this.hashes.has(key)) return "hash";
-    if (this.sets.has(key)) return "set";
-    return "none";
+    const value = this.peek(key)?.value;
+    if (value === undefined) return "none";
+    return typeof value === "string" ? "string" : value instanceof Map ? "hash" : "set";
   }
 
-  public rename(oldKey: string, newKey: string): boolean {
-    const val = this.get(oldKey);
-    if (val === null) return false;
-
-    const entry = this.store.get(oldKey)!;
-    const ttlMs = entry.expiresAt !== null ? Math.max(0, entry.expiresAt - Date.now()) : undefined;
-
-    this.delete(oldKey);
-    this.set(newKey, val, ttlMs);
+  public rename(from: string, to: string): boolean {
+    const entry = this.peek(from);
+    if (!entry) return false;
+    this.changes++;
+    if (from === to) return true;
+    this.remove(from);
+    this.remove(to);
+    entry.size += to.length - from.length;
+    this.entries.set(to, entry);
+    this.usedBytes += entry.size;
+    if (entry.expiresAt !== null) this.volatile.add(to);
     return true;
   }
 
-  public incr(key: string, delta: number = 1): number {
-    const current = this.get(key);
-    let num = 0;
-    if (current !== null) {
-      num = parseInt(current, 10);
-      if (isNaN(num)) {
-        throw new Error("value is not an integer or out of range");
-      }
+  public *liveEntries(): Generator<[string, Entry]> {
+    const now = Date.now();
+    for (const pair of this.entries) {
+      if (pair[1].expiresAt === null || pair[1].expiresAt > now) yield pair;
     }
-    num += delta;
-    this.set(key, num.toString());
-    return num;
-  }
-
-  public append(key: string, value: string): number {
-    const current = this.get(key) ?? "";
-    const updated = current + value;
-    this.set(key, updated);
-    return Buffer.byteLength(updated, "utf-8");
-  }
-
-  public strlen(key: string): number {
-    const current = this.get(key);
-    if (current === null) return 0;
-    return Buffer.byteLength(current, "utf-8");
-  }
-
-  public flushdb(): void {
-    this.store.clear();
-    this.hashes.clear();
-    this.sets.clear();
   }
 
   public dbsize(): number {
-    let count = 0;
+    let dead = 0;
     const now = Date.now();
-    for (const [_, v] of this.store.entries()) {
-      if (v.expiresAt === null || now <= v.expiresAt) count++;
+    for (const key of this.volatile) if (this.entries.get(key)!.expiresAt! <= now) dead++;
+    return this.entries.size - dead;
+  }
+
+  public flushdb(): void {
+    this.entries.clear();
+    this.volatile.clear();
+    this.usedBytes = 0;
+    this.changes++;
+  }
+
+  // --- Expiry ---
+  public expireAt(key: string, at: number | null): boolean {
+    const entry = this.peek(key);
+    if (!entry || (at === null && entry.expiresAt === null)) return false;
+    this.changes++;
+    if (at !== null && at <= Date.now()) return this.remove(key);
+    entry.expiresAt = at;
+    if (at === null) this.volatile.delete(key);
+    else this.volatile.add(key);
+    return true;
+  }
+
+  /** Milliseconds left, -1 without an expiry, -2 if the key does not exist. */
+  public pttl(key: string): number {
+    const entry = this.peek(key);
+    if (!entry) return -2;
+    return entry.expiresAt === null ? -1 : entry.expiresAt - Date.now();
+  }
+
+  /** Checks 20 keys at a time, carrying on from the last pass, and repeats while many are dead. */
+  public expireCycle(): void {
+    for (let round = 0; round < 50; round++) {
+      let dead = 0;
+      for (let i = 0; i < 20; i++) {
+        const next = this.sweep.next();
+        if (next.done) {
+          this.sweep = this.volatile.values();
+          return;
+        }
+        if (!this.peek(next.value)) dead++;
+      }
+      if (dead < 5) return;
     }
-    count += this.hashes.size;
-    count += this.sets.size;
-    return count;
+  }
+
+  // --- Strings ---
+  public set(key: string, value: string, ttlMs?: number): void {
+    this.put(key, value, ttlMs === undefined ? null : Date.now() + ttlMs);
+  }
+
+  public get(key: string): string | null {
+    return this.str(key);
+  }
+
+  public incr(key: string, delta: bigint): bigint {
+    const next = parseInt64(this.str(key) ?? "0") + delta;
+    if (next > INT64_MAX || next < INT64_MIN) throw new CommandError("increment or decrement would overflow");
+    this.put(key, String(next), this.entries.get(key)?.expiresAt ?? null);
+    return next;
+  }
+
+  public append(key: string, suffix: string): number {
+    const next = (this.str(key) ?? "") + suffix;
+    this.put(key, next, this.entries.get(key)?.expiresAt ?? null);
+    return next.length;
   }
 
   // --- Hashes ---
-  public hset(key: string, field: string, value: string): number {
-    let map = this.hashes.get(key);
-    let isNewField = false;
-    if (!map) {
-      map = new Map();
-      this.hashes.set(key, map);
-      isNewField = true;
-    } else {
-      isNewField = !map.has(field);
+  public hset(key: string, pairs: string[]): number {
+    let map = this.hash(key);
+    let bytes = map ? 0 : key.length + KEY_OVERHEAD;
+    for (let i = 0; i < pairs.length; i += 2) bytes += pairs[i].length + pairs[i + 1].length + ITEM_OVERHEAD;
+    this.makeRoom(bytes);
+    map = this.hash(key); // making room may have evicted it
+    if (!map) this.put(key, (map = new Map()));
+    let added = 0;
+    for (let i = 0; i < pairs.length; i += 2) {
+      const [field, value] = [pairs[i], pairs[i + 1]];
+      const old = map.get(field);
+      map.set(field, value);
+      this.grow(key, old === undefined ? field.length + value.length + ITEM_OVERHEAD : value.length - old.length);
+      if (old === undefined) added++;
     }
-    map.set(field, value);
-    return isNewField ? 1 : 0;
+    return added;
   }
 
   public hget(key: string, field: string): string | null {
-    const map = this.hashes.get(key);
-    if (!map) return null;
-    return map.get(field) ?? null;
+    return this.hash(key)?.get(field) ?? null;
   }
 
-  public hgetall(key: string): [string, string][] {
-    const map = this.hashes.get(key);
-    if (!map) return [];
-    return Array.from(map.entries());
+  public hgetall(key: string): Map<string, string> {
+    return this.hash(key) ?? new Map();
+  }
+
+  public hdel(key: string, fields: string[]): number {
+    const map = this.hash(key);
+    let removed = 0;
+    for (const field of fields) {
+      const old = map?.get(field);
+      if (old === undefined) continue;
+      map!.delete(field);
+      this.grow(key, -(field.length + old.length + ITEM_OVERHEAD));
+      removed++;
+    }
+    if (map?.size === 0) this.remove(key);
+    return removed;
   }
 
   // --- Sets ---
   public sadd(key: string, members: string[]): number {
-    let set = this.sets.get(key);
-    if (!set) {
-      set = new Set();
-      this.sets.set(key, set);
+    let set = this.members(key);
+    const added = new Set(members.filter((m) => !set?.has(m)));
+    if (added.size === 0) return 0;
+    let bytes = set ? 0 : key.length + KEY_OVERHEAD;
+    for (const m of added) bytes += m.length + ITEM_OVERHEAD;
+    this.makeRoom(bytes);
+    set = this.members(key);
+    if (!set) this.put(key, (set = new Set()));
+    for (const m of added) {
+      set.add(m);
+      this.grow(key, m.length + ITEM_OVERHEAD);
     }
-    let addedCount = 0;
-    for (const m of members) {
-      if (!set.has(m)) {
-        set.add(m);
-        addedCount++;
-      }
-    }
-    return addedCount;
+    return added.size;
   }
 
-  public smembers(key: string): string[] {
-    const set = this.sets.get(key);
-    if (!set) return [];
-    return Array.from(set.values());
+  public smembers(key: string): Set<string> {
+    return this.members(key) ?? new Set();
   }
 
   public sismember(key: string, member: string): boolean {
-    const set = this.sets.get(key);
-    if (!set) return false;
-    return set.has(member);
+    return this.members(key)?.has(member) ?? false;
   }
 
-  // Export raw data for RDB / Compaction
-  public getAllEntries(): Array<{ key: string; value: string; expiresAt: number | null }> {
-    const entries: Array<{ key: string; value: string; expiresAt: number | null }> = [];
-    const now = Date.now();
-    for (const [k, v] of this.store.entries()) {
-      if (v.expiresAt === null || now <= v.expiresAt) {
-        entries.push({ key: k, value: v.value, expiresAt: v.expiresAt });
-      }
+  public srem(key: string, members: string[]): number {
+    const set = this.members(key);
+    let removed = 0;
+    for (const m of members) {
+      if (!set?.delete(m)) continue;
+      this.grow(key, -(m.length + ITEM_OVERHEAD));
+      removed++;
     }
-    return entries;
-  }
-
-  public getAllHashes(): Array<{ key: string; fields: [string, string][] }> {
-    const res: Array<{ key: string; fields: [string, string][] }> = [];
-    for (const [k, map] of this.hashes.entries()) {
-      res.push({ key: k, fields: Array.from(map.entries()) });
-    }
-    return res;
-  }
-
-  public getAllSets(): Array<{ key: string; members: string[] }> {
-    const res: Array<{ key: string; members: string[] }> = [];
-    for (const [k, set] of this.sets.entries()) {
-      res.push({ key: k, members: Array.from(set.values()) });
-    }
-    return res;
-  }
-
-  // Compatibility helpers
-  public saveRdb(filepath: string = "dump.rdb"): void {
-    const dir = path.dirname(filepath);
-    if (dir && dir !== "." && !fs.existsSync(dir)) {
-      fs.mkdirSync(dir, { recursive: true });
-    }
-    const data = {
-      version: 1,
-      timestamp: Date.now(),
-      store: this.getAllEntries(),
-      hashes: this.getAllHashes(),
-      sets: this.getAllSets()
-    };
-    fs.writeFileSync(filepath, JSON.stringify(data, null, 2), "utf-8");
-  }
-
-  public loadRdb(filepath: string = "dump.rdb"): boolean {
-    if (!fs.existsSync(filepath)) return false;
-    try {
-      const content = fs.readFileSync(filepath, "utf-8");
-      const data = JSON.parse(content);
-      const now = Date.now();
-      if (Array.isArray(data.store)) {
-        for (const item of data.store) {
-          if (item.expiresAt === null || now <= item.expiresAt) {
-            this.store.set(item.key, {
-              value: item.value,
-              type: "string",
-              createdAt: now,
-              lastAccessedAt: now,
-              expiresAt: item.expiresAt
-            });
-          }
-        }
-      }
-      if (Array.isArray(data.hashes)) {
-        for (const h of data.hashes) {
-          const map = new Map<string, string>(h.fields);
-          this.hashes.set(h.key, map);
-        }
-      }
-      if (Array.isArray(data.sets)) {
-        for (const s of data.sets) {
-          this.sets.set(s.key, new Set<string>(s.members));
-        }
-      }
-      return true;
-    } catch {
-      return false;
-    }
-  }
-
-  public destroy(): void {
-    this.ttlScheduler.stop();
+    if (set?.size === 0) this.remove(key);
+    return removed;
   }
 }

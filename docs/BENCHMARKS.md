@@ -5,7 +5,7 @@
 - **Machine**: Laptop, Intel Core Ultra 5 226V (8 cores), 16 GB RAM, on battery with the Balanced power plan
 - **Operating System**: Windows 11 (x64)
 - **Runtime**: Node.js v26.14.0
-- **Measured**: 2026-12-23, mini-redis v2.1.0
+- **Measured**: 2026-12-23, mini-redis v2.1.0. Version 2.2.0 changed the storage and AOF code, and these figures have not been measured again
 - **Harness**: `benchmarks/run-all.ts`, with the server and the clients in the same Node.js process
 - **Clients**: Native TCP sockets over loopback. Each client waits for a reply before sending the next command, so there is no pipelining.
 

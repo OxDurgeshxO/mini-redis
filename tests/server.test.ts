@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert";
 import fs from "node:fs";
 import path from "node:path";
-import { MiniRedisServer } from "../dist/server.js";
+import { MiniRedisServer } from "../dist/server/tcp-server.js";
 
 const TEST_RDB = path.resolve("./test_dump.rdb");
 

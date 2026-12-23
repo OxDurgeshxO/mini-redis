@@ -78,12 +78,12 @@ describe("Redis Cluster Hash Slot (CRC16)", () => {
 
     const keyslotRes = router.dispatch(["CLUSTER", "KEYSLOT", "athlete:100"]);
     const expectedSlot = keyToSlot("athlete:100");
-    assert.equal(keyslotRes.response.toString(), `:${expectedSlot}\r\n`);
+    assert.equal(keyslotRes.toString(), `:${expectedSlot}\r\n`);
 
     const infoRes = router.dispatch(["CLUSTER", "INFO"]);
-    assert.ok(infoRes.response.toString().includes("cluster_state:ok"));
+    assert.ok(infoRes.toString().includes("cluster_state:ok"));
 
     const slotsRes = router.dispatch(["CLUSTER", "SLOTS"]);
-    assert.ok(slotsRes.response.toString().startsWith("*"));
+    assert.ok(slotsRes.toString().startsWith("*"));
   });
 });

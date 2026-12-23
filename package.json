@@ -1,7 +1,7 @@
 {
   "name": "@oxdurgesh/mini-redis",
-  "version": "2.1.0",
-  "description": "Wire-compatible, in-memory Redis implementation from scratch in TypeScript with RESP2/RESP3 protocol, AOF persistence, RDB snapshotting, and Prometheus observability",
+  "version": "2.2.0",
+  "description": "A Redis-compatible subset built from scratch in TypeScript to learn how Redis works: RESP2/RESP3, AOF and snapshot persistence, eviction and Prometheus metrics",
   "main": "dist/index.js",
   "bin": {
     "mini-redis": "./dist/index.js"
@@ -16,13 +16,11 @@
   },
   "files": [
     "dist",
-    "sea-config.json",
     "README.md",
     "LICENSE"
   ],
   "scripts": {
     "build": "tsc",
-    "build:sea": "tsc && node --experimental-sea-config sea-config.json",
     "start": "node dist/index.js",
     "dev": "tsx src/index.ts",
     "cli": "tsx scripts/cli.ts",
@@ -46,11 +44,11 @@
   "license": "MIT",
   "devDependencies": {
     "@types/node": "^26.6.12",
+    "fast-check": "^5.0.1",
     "tsx": "^4.23.16",
     "typescript": "^5.7.3"
   },
   "dependencies": {
-    "fast-check": "^5.0.1",
     "zod": "^4.6.7"
   }
 }

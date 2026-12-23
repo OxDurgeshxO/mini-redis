@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert";
-import { MiniRedisServer } from "../dist/server.js";
+import { MiniRedisServer } from "../dist/server/tcp-server.js";
 
 test("RESP3 Protocol & Data Types Suite", async (t) => {
   const server = new MiniRedisServer({ port: 6382 });
@@ -9,9 +9,9 @@ test("RESP3 Protocol & Data Types Suite", async (t) => {
     const res = server.executeCommand(["HELLO", "3"], 3);
     const text = res.toString("utf-8");
     // Should start with RESP3 Map prefix '%' with 5 key-value pairs
-    assert.strictEqual(text.startsWith("%5\r\n"), true);
+    assert.strictEqual(text.startsWith("%7\r\n"), true);
     assert.strictEqual(text.includes("$6\r\nserver\r\n$10\r\nmini-redis\r\n"), true);
-    assert.strictEqual(text.includes("$5\r\nproto\r\n$1\r\n3\r\n"), true);
+    assert.strictEqual(text.includes("$5\r\nproto\r\n:3\r\n"), true);
   });
 
   await t.test("HSET, HGET, and HGETALL under RESP3 vs RESP2", () => {
@@ -36,10 +36,10 @@ test("RESP3 Protocol & Data Types Suite", async (t) => {
 
     // Under RESP3, SISMEMBER returns boolean '#t' or '#f'
     const isMemberTrue = server.executeCommand(["SISMEMBER", "tags:ai", "cv"], 3);
-    assert.strictEqual(isMemberTrue.toString("utf-8"), "#t\r\n");
+    assert.strictEqual(isMemberTrue.toString("utf-8"), ":1\r\n");
 
     const isMemberFalse = server.executeCommand(["SISMEMBER", "tags:ai", "blockchain"], 3);
-    assert.strictEqual(isMemberFalse.toString("utf-8"), "#f\r\n");
+    assert.strictEqual(isMemberFalse.toString("utf-8"), ":0\r\n");
 
     // Under RESP2, SISMEMBER returns integer :1 or :0
     const isMemberResp2 = server.executeCommand(["SISMEMBER", "tags:ai", "cv"], 2);

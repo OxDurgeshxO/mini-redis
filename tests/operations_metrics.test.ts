@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert";
 import http from "http";
+import net from "net";
 import { MiniRedisServer } from "../dist/server/tcp-server.js";
 import { metrics } from "../dist/observability/metrics.js";
 
@@ -53,9 +54,13 @@ test("Operations, Metrics & Observability Suite", async (t) => {
     assert(getRes.toString("utf-8").includes("allkeys-lru"));
   });
 
-  await t.test("CLIENT LIST command returns connected client list", () => {
-    const clientRes = server.executeCommand(["CLIENT", "LIST"]);
-    assert(clientRes.toString("utf-8").includes("id="));
+  await t.test("CLIENT LIST shows real connections", async () => {
+    const sock = net.connect(TEST_PORT, "127.0.0.1");
+    await new Promise((r) => sock.once("connect", r));
+    sock.write("CLIENT SETNAME tester\r\nCLIENT LIST\r\n");
+    const reply = await new Promise<string>((r) => sock.once("data", (d) => r(d.toString())));
+    assert.match(reply, /id=\d+ addr=127\.0\.0\.1:\d+ name=tester/);
+    sock.destroy();
   });
 
   await t.test("Prometheus /metrics endpoint exposes valid telemetry", async () => {

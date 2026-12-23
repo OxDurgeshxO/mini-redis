@@ -1,119 +1,96 @@
-import { KeyValueStore } from "../storage/memory-store.js";
-import { RespEncoder } from "../protocol/resp/encoder.js";
-import { ProtocolVersion } from "../protocol/resp/types.js";
+import { CommandError, OK, Reply } from "../protocol/resp/encoder.js";
+import { parseInt64 } from "../storage/memory-store.js";
+import { CommandTable, Context } from "./types.js";
 
-export class StringCommands {
-  public static set(args: string[], store: KeyValueStore, proto: ProtocolVersion): Buffer {
-    if (args.length < 3) {
-      return RespEncoder.error("wrong number of arguments for 'set' command");
-    }
-
-    const key = args[1];
-    const val = args[2];
-    let ttlMs: number | undefined;
-    let nx = false;
-    let xx = false;
-    let returnOld = false;
-
-    for (let i = 3; i < args.length; i++) {
-      const opt = args[i].toUpperCase();
-      if (opt === "EX" && i + 1 < args.length) {
-        const sec = parseInt(args[i + 1], 10);
-        if (isNaN(sec) || sec <= 0) return RespEncoder.error("value is not an integer or out of range");
-        ttlMs = sec * 1000;
-        i++;
-      } else if (opt === "PX" && i + 1 < args.length) {
-        const ms = parseInt(args[i + 1], 10);
-        if (isNaN(ms) || ms <= 0) return RespEncoder.error("value is not an integer or out of range");
-        ttlMs = ms;
-        i++;
-      } else if (opt === "NX") {
-        nx = true;
-      } else if (opt === "XX") {
-        xx = true;
-      } else if (opt === "GET") {
-        returnOld = true;
-      } else {
-        return RespEncoder.error("syntax error");
-      }
-    }
-
-    if (nx && xx) {
-      return RespEncoder.error("syntax error");
-    }
-
-    const oldVal = returnOld ? store.get(key) : null;
-    const ok = store.set(key, val, ttlMs, nx, xx);
-
-    if (returnOld) {
-      return RespEncoder.bulkString(oldVal, proto);
-    }
-
-    if (!ok) {
-      return RespEncoder.null(proto);
-    }
-
-    return RespEncoder.ok();
+/** Turns a time argument into an absolute epoch time in ms. */
+export function expiryTime(text: string, unit: 1 | 1000, absolute: boolean, command: string, positive = true): number {
+  const n = Number(parseInt64(text)) * unit;
+  const at = absolute ? n : Date.now() + n;
+  if ((positive && n <= 0) || !Number.isSafeInteger(at)) {
+    throw new CommandError(`invalid expire time in '${command}' command`);
   }
-
-  public static get(args: string[], store: KeyValueStore, proto: ProtocolVersion): Buffer {
-    if (args.length !== 2) {
-      return RespEncoder.error("wrong number of arguments for 'get' command");
-    }
-    const val = store.get(args[1]);
-    return RespEncoder.bulkString(val, proto);
-  }
-
-  public static del(args: string[], store: KeyValueStore): Buffer {
-    if (args.length < 2) {
-      return RespEncoder.error("wrong number of arguments for 'del' command");
-    }
-    let count = 0;
-    for (let i = 1; i < args.length; i++) {
-      if (store.delete(args[i])) {
-        count++;
-      }
-    }
-    return RespEncoder.integer(count);
-  }
-
-  public static incr(args: string[], store: KeyValueStore): Buffer {
-    if (args.length !== 2) {
-      return RespEncoder.error("wrong number of arguments for 'incr' command");
-    }
-    try {
-      const res = store.incr(args[1], 1);
-      return RespEncoder.integer(res);
-    } catch (e: any) {
-      return RespEncoder.error(e.message);
-    }
-  }
-
-  public static decr(args: string[], store: KeyValueStore): Buffer {
-    if (args.length !== 2) {
-      return RespEncoder.error("wrong number of arguments for 'decr' command");
-    }
-    try {
-      const res = store.incr(args[1], -1);
-      return RespEncoder.integer(res);
-    } catch (e: any) {
-      return RespEncoder.error(e.message);
-    }
-  }
-
-  public static append(args: string[], store: KeyValueStore): Buffer {
-    if (args.length !== 3) {
-      return RespEncoder.error("wrong number of arguments for 'append' command");
-    }
-    const len = store.append(args[1], args[2]);
-    return RespEncoder.integer(len);
-  }
-
-  public static strlen(args: string[], store: KeyValueStore): Buffer {
-    if (args.length !== 2) {
-      return RespEncoder.error("wrong number of arguments for 'strlen' command");
-    }
-    const len = store.strlen(args[1]);
-    return RespEncoder.integer(len);
-  }
+  return at;
 }
+
+function set({ args, store }: Context): Reply {
+  const [, key, value] = args;
+  let expiresAt: number | null = null;
+  let condition = "";
+  let expiry = "";
+  let returnOld = false;
+  for (let i = 3; i < args.length; i++) {
+    const opt = args[i].toUpperCase();
+    if ((opt === "NX" || opt === "XX") && (!condition || condition === opt)) condition = opt;
+    else if (opt === "GET") returnOld = true;
+    else if (opt === "KEEPTTL" && !expiry) expiry = opt;
+    else if (["EX", "PX", "EXAT", "PXAT"].includes(opt) && !expiry && i + 1 < args.length) {
+      expiry = opt;
+      expiresAt = expiryTime(args[++i], opt.startsWith("E") ? 1000 : 1, opt.endsWith("AT"), "set");
+    } else throw new CommandError("syntax error");
+  }
+
+  const old = returnOld ? store.get(key) : null;
+  const entry = store.peek(key);
+  if (condition && (condition === "NX") === (entry !== undefined)) return old;
+  store.put(key, value, expiry === "KEEPTTL" ? (entry?.expiresAt ?? null) : expiresAt);
+  return returnOld ? old : OK;
+}
+
+const setex = (unit: 1 | 1000, name: string) => ({ args, store }: Context): Reply => {
+  store.put(args[1], args[3], expiryTime(args[2], unit, false, name));
+  return OK;
+};
+
+function mset({ args, store }: Context): Reply {
+  if (args.length % 2 === 0) throw new CommandError("wrong number of arguments for 'mset' command");
+  for (let i = 1; i < args.length; i += 2) store.put(args[i], args[i + 1]);
+  return OK;
+}
+
+/** Like store.get, but null for a key of another type (MGET never fails). */
+const getAny = (ctx: Context, key: string) => {
+  const value = ctx.store.peek(key)?.value;
+  return typeof value === "string" ? value : null;
+};
+
+export const stringCommands: CommandTable = {
+  SET: { arity: -3, write: true, run: set },
+  SETEX: { arity: 4, write: true, run: setex(1000, "setex") },
+  PSETEX: { arity: 4, write: true, run: setex(1, "psetex") },
+  SETNX: {
+    arity: 3,
+    write: true,
+    run: ({ args, store }) => {
+      if (store.exists(args[1])) return 0;
+      store.put(args[1], args[2]);
+      return 1;
+    }
+  },
+  GET: { arity: 2, run: ({ args, store }) => store.get(args[1]) },
+  GETSET: {
+    arity: 3,
+    write: true,
+    run: ({ args, store }) => {
+      const old = store.get(args[1]);
+      store.put(args[1], args[2]);
+      return old;
+    }
+  },
+  GETDEL: {
+    arity: 2,
+    write: true,
+    run: ({ args, store }) => {
+      const old = store.get(args[1]);
+      if (old !== null) store.delete(args[1]);
+      return old;
+    }
+  },
+  MGET: { arity: -2, keys: [1, -1, 1], run: (ctx) => ctx.args.slice(1).map((key) => getAny(ctx, key)) },
+  MSET: { arity: -3, write: true, keys: [1, -1, 2], run: mset },
+  INCR: { arity: 2, write: true, run: ({ args, store }) => store.incr(args[1], 1n) },
+  DECR: { arity: 2, write: true, run: ({ args, store }) => store.incr(args[1], -1n) },
+  INCRBY: { arity: 3, write: true, run: ({ args, store }) => store.incr(args[1], parseInt64(args[2])) },
+  DECRBY: { arity: 3, write: true, run: ({ args, store }) => store.incr(args[1], -parseInt64(args[2])) },
+  APPEND: { arity: 3, write: true, run: ({ args, store }) => store.append(args[1], args[2]) },
+  STRLEN: { arity: 2, run: ({ args, store }) => (store.get(args[1]) ?? "").length }
+};

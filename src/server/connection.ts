@@ -1,101 +1,62 @@
 import net from "net";
-import { timingSafeEqual } from "crypto";
+import { Session } from "../commands/types.js";
 import { RespEncoder } from "../protocol/resp/encoder.js";
-import { RespParser } from "../protocol/resp/parser.js";
-import { ProtocolVersion } from "../protocol/resp/types.js";
-import { CommandRouter } from "./router.js";
+import { DEFAULT_LIMITS, ProtocolError, RespParser, UNAUTHENTICATED_LIMITS } from "../protocol/resp/parser.js";
 import { logger } from "../observability/logger.js";
+import { CommandRouter } from "./router.js";
 
 export class ClientConnection {
-  public readonly id: string;
-  private socket: net.Socket;
-  private router: CommandRouter;
-  private parser: RespParser = new RespParser();
-  private proto: ProtocolVersion = 2;
-  private onCloseCallback: () => void;
+  private parser = new RespParser();
   private isDestroyed = false;
-  // Optional password: set REDIS_PASSWORD to require AUTH before any other command.
-  private password = process.env.REDIS_PASSWORD || "";
-  private authed = !process.env.REDIS_PASSWORD;
 
   constructor(
-    id: string,
-    socket: net.Socket,
-    router: CommandRouter,
-    onCloseCallback: () => void
+    public readonly session: Session,
+    private socket: net.Socket,
+    private router: CommandRouter,
+    private onClose: () => void
   ) {
-    this.id = id;
-    this.socket = socket;
-    this.router = router;
-    this.onCloseCallback = onCloseCallback;
-
-    this.socket.on("data", (chunk: Buffer) => this.handleData(chunk));
-    this.socket.on("error", (err: Error) => this.handleError(err));
-    this.socket.on("close", () => this.handleClose());
+    socket.on("data", (chunk: Buffer) => this.handleData(chunk));
+    socket.on("error", (err: Error) => {
+      logger.debug("Client socket error", { connectionId: session.id, error: err.message });
+      this.destroy();
+    });
+    socket.on("close", () => this.destroy());
   }
 
   private handleData(chunk: Buffer): void {
-    if (this.isDestroyed) return;
-
-    this.parser.append(chunk);
+    const { session, parser, socket } = this;
+    if (this.isDestroyed || session.closing) return;
+    parser.append(chunk);
 
     const responses: Buffer[] = [];
-    while (true) {
-      const commandArgs = this.parser.parse();
-      if (!commandArgs || commandArgs.length === 0) break;
-
-      const gate = this.checkAuth(commandArgs);
-      if (gate) {
-        responses.push(gate);
-        continue;
+    try {
+      while (!session.closing) {
+        parser.limits = session.authed ? DEFAULT_LIMITS : UNAUTHENTICATED_LIMITS;
+        const args = parser.parse();
+        if (!args) break;
+        responses.push(this.router.dispatch(args, session));
       }
-      const { response, newProto } = this.router.dispatch(commandArgs, this.proto);
-      if (newProto !== undefined) {
-        this.proto = newProto;
-      }
-      responses.push(response);
+    } catch (err) {
+      // One bad client must never take the server down.
+      session.closing = true;
+      if (err instanceof ProtocolError) responses.push(RespEncoder.error(`Protocol error: ${err.message}`));
+      else logger.error("Connection closed after an unexpected error", { error: String(err) });
     }
 
-    if (responses.length > 0) {
-      const combined = responses.length === 1 ? responses[0] : Buffer.concat(responses);
-      const canContinue = this.socket.write(combined);
-      if (!canContinue) {
-        this.socket.pause();
-        this.socket.once("drain", () => {
-          this.socket.resume();
-        });
-      }
+    if (session.closing) {
+      parser.clear();
+      socket.end(Buffer.concat(responses));
+    } else if (responses.length > 0 && !socket.write(Buffer.concat(responses))) {
+      socket.pause();
+      socket.once("drain", () => socket.resume());
     }
-  }
-
-  private checkAuth(args: string[]): Buffer | null {
-    if (this.authed) return null;
-    if (args[0].toUpperCase() !== "AUTH") return RespEncoder.error("NOAUTH Authentication required.");
-    const given = Buffer.from(args[args.length - 1] ?? "");
-    const want = Buffer.from(this.password);
-    if (args.length >= 2 && given.length === want.length && timingSafeEqual(given, want)) {
-      this.authed = true;
-      return RespEncoder.simpleString("OK");
-    }
-    return RespEncoder.error("ERR invalid password");
-  }
-
-  private handleError(err: Error): void {
-    logger.debug("Client socket error", { connectionId: this.id, error: err.message });
-    this.destroy();
-  }
-
-  private handleClose(): void {
-    this.destroy();
   }
 
   public destroy(): void {
     if (this.isDestroyed) return;
     this.isDestroyed = true;
     this.parser.clear();
-    try {
-      this.socket.destroy();
-    } catch {}
-    this.onCloseCallback();
+    this.socket.destroy();
+    this.onClose();
   }
 }

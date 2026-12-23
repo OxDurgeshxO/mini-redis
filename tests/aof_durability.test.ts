@@ -4,6 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { AofEngine } from "../dist/persistence/aof.js";
+import { CommandRouter } from "../dist/server/router.js";
 import { KeyValueStore } from "../dist/storage/memory-store.js";
 
 const tmp = () => path.join(fs.mkdtempSync(path.join(os.tmpdir(), "aof-")), "a.aof");
@@ -23,9 +24,10 @@ test("expiry does not restart on replay", async () => {
   const file = tmp();
   const aof = new AofEngine(file, "always");
   aof.init();
-  aof.write(["SET", "a", "v", "PX", "50"]);
-  aof.write(["SET", "b", "v"]);
-  aof.write(["EXPIRE", "b", "1"]);
+  const router = new CommandRouter(new KeyValueStore(), aof);
+  router.dispatch(["SET", "a", "v", "PX", "50"]);
+  router.dispatch(["SET", "b", "v"]);
+  router.dispatch(["EXPIRE", "b", "1"]);
   aof.close();
   await new Promise((r) => setTimeout(r, 1100));
   const store = new KeyValueStore();

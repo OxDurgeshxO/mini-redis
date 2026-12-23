@@ -1,3 +1,15 @@
+# Create the password first:
+#   kubectl create secret generic mini-redis-auth --from-literal=password=<your password>
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: mini-redis-pvc
+spec:
+  accessModes: ["ReadWriteOnce"]
+  resources:
+    requests:
+      storage: 1Gi
+---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -6,6 +18,8 @@ metadata:
     app: mini-redis
 spec:
   replicas: 1
+  strategy:
+    type: Recreate # two servers must never share one AOF
   selector:
     matchLabels:
       app: mini-redis
@@ -19,16 +33,36 @@ spec:
         prometheus.io/path: "/metrics"
     spec:
       terminationGracePeriodSeconds: 30
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
       containers:
         - name: mini-redis
-          image: ghcr.io/oxdurgeshxo/mini-redis:latest
+          image: ghcr.io/oxdurgeshxo/mini-redis:2.2.0
           imagePullPolicy: IfNotPresent
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
           ports:
             - containerPort: 6379
               name: redis-port
             - containerPort: 9121
               name: metrics-port
           env:
+            - name: REDIS_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: mini-redis-auth
+                  key: password
+            - name: REDIS_MAX_MEMORY
+              value: "200mb"
             - name: REDIS_PORT
               value: "6379"
             - name: METRICS_PORT
@@ -50,10 +84,10 @@ spec:
             limits:
               cpu: 500m
               memory: 512Mi
+          # /healthz fails when the AOF cannot be written. A restart would not fix that.
           livenessProbe:
-            httpGet:
-              path: /healthz
-              port: 9121
+            tcpSocket:
+              port: 6379
             initialDelaySeconds: 5
             periodSeconds: 10
           readinessProbe:
