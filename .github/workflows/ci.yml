@@ -40,3 +40,24 @@ jobs:
 
       - name: Run Benchmark Smoke Test
         run: npm run benchmark
+
+  container:
+    name: Container answers PING
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Build image
+        run: docker build -t mini-redis:ci .
+
+      - name: Start it and send PING
+        run: |
+          docker run -d --name mini-redis -p 127.0.0.1:6379:6379 mini-redis:ci
+          for _ in $(seq 1 30); do
+            reply=$( (exec 3<>/dev/tcp/127.0.0.1/6379 && printf 'PING\r\n' >&3 && timeout 2 head -c 5 <&3) 2>/dev/null ) || true
+            if [[ $reply == "+PONG" ]]; then echo "got +PONG"; exit 0; fi
+            sleep 1
+          done
+          docker logs mini-redis
+          exit 1
