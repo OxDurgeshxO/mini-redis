@@ -46,7 +46,7 @@
     "@types/node": "^26.6.12",
     "fast-check": "^5.0.1",
     "tsx": "^4.23.16",
-    "typescript": "^5.7.3"
+    "typescript": "^7.1.2"
   },
   "dependencies": {
     "zod": "^4.6.7"
